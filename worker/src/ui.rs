@@ -93,6 +93,13 @@ pub enum UiEvent {
     SetCutSegments {
         segments: Vec<CutSegmentInfo>,
     },
+    CutSegmentStarted {
+        index: usize,
+        total: usize,
+    },
+    CutUploadTargets {
+        ids: Vec<String>,
+    },
 }
 
 #[derive(Serialize)]

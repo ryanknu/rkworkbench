@@ -21,6 +21,7 @@ use crate::ui::UiEvent;
 static SENDER: OnceLock<Mutex<Sender<IncomingRequest>>> = OnceLock::new();
 static FFMPEG_SENDER: OnceLock<Mutex<Sender<IncomingRequest>>> = OnceLock::new();
 static RSYNC_SENDER: OnceLock<Mutex<Sender<IncomingRequest>>> = OnceLock::new();
+static COPY_SENDER: OnceLock<Mutex<Sender<IncomingRequest>>> = OnceLock::new();
 static MEDIA: OnceLock<Mutex<MediaState>> = OnceLock::new();
 
 // Recreate the C callback type in Rust
@@ -67,6 +68,9 @@ pub extern "C" fn start_rust_processing(ptrd: usize, media_dir: *const c_char, c
     let (r_send, r_recv) = channel();
     RSYNC_SENDER.set(Mutex::new(r_send)).unwrap();
 
+    let (c_send, c_recv) = channel();
+    COPY_SENDER.set(Mutex::new(c_send)).unwrap();
+
     // Initial set up
     let media_dir = cstr(media_dir);
     let path = PathBuf::from_str(&media_dir).unwrap();
@@ -107,8 +111,6 @@ pub extern "C" fn start_rust_processing(ptrd: usize, media_dir: *const c_char, c
                 MatchScan(id, command) => requests::match_scan(&MEDIA, id, command, |e| push!(cb, ptrd, &e)),
                 FetchTmdbStill(id) => requests::fetch_tmdb_still(&MEDIA, id),
                 FetchMkvInfo(path) => requests::fetch_mkv_info(&MEDIA, path),
-                CopyFromUsb(delete_source) => requests::copy_from_usb(&MEDIA, delete_source, |e| push!(cb, ptrd, &e)),
-                ImportPath(path) => requests::import_path(&MEDIA, path, |e| push!(cb, ptrd, &e)),
                 AddToStitch(path) => requests::add_to_stitch(&MEDIA, path),
                 RemoveFromStitch(index) => requests::remove_from_stitch(&MEDIA, index),
                 ReorderStitch(from, to) => requests::reorder_stitch(&MEDIA, from, to),
@@ -145,6 +147,32 @@ pub extern "C" fn start_rust_processing(ptrd: usize, media_dir: *const c_char, c
             let events = match message.clone() {
                 RsyncRequest(id, tv_loc, movie_loc) => requests::rsync_show(&MEDIA, id, tv_loc, movie_loc, |e| push!(cb, ptrd, &e)),
                 RsyncFromNasRequest(id, tv_loc, movie_loc) => requests::rsync_from_nas(&MEDIA, id, tv_loc, movie_loc, |e| push!(cb, ptrd, &e)),
+                _ => vec![],
+            };
+
+            for event in events {
+                push!(cb, ptrd, &event);
+            }
+
+            push!(cb, ptrd, &UiEvent::CommandCompleted(message));
+        }
+    });
+
+    // Spawn a new background thread for USB copy / import requests. These can run for
+    // 20+ minutes, and the general thread has to stay free for fast ops like TMDB lookups.
+    thread::spawn(move || {
+        loop {
+            let message = match c_recv.recv() {
+                Ok(message) => message,
+                Err(x) => panic!("Copy receiver error. Background worker panic. RecvError: {:?}", x),
+            };
+
+            push!(cb, ptrd, &UiEvent::CommandStarted(message.clone()));
+
+            // Process `message`
+            let events = match message.clone() {
+                CopyFromUsb(delete_source) => requests::copy_from_usb(&MEDIA, delete_source, |e| push!(cb, ptrd, &e)),
+                ImportPath(path) => requests::import_path(&MEDIA, path, |e| push!(cb, ptrd, &e)),
                 _ => vec![],
             };
 
@@ -392,14 +420,14 @@ pub extern "C" fn fetch_mkv_info(path: *const c_char) {
 #[unsafe(no_mangle)]
 pub extern "C" fn copy_from_usb(delete_source: bool) {
     println!("[rust] copy_from_usb called");
-    SENDER.get().map(|s| s.lock().unwrap().send(CopyFromUsb(delete_source)));
+    COPY_SENDER.get().map(|s| s.lock().unwrap().send(CopyFromUsb(delete_source)));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn import_path(path: *const c_char) {
     let path = cstr(path);
     println!("[rust] import_path called with {}", path);
-    SENDER.get().map(|s| s.lock().unwrap().send(ImportPath(path)));
+    COPY_SENDER.get().map(|s| s.lock().unwrap().send(ImportPath(path)));
 }
 
 /// Synchronous, lock-free probe of whatever's currently plugged in, meant to be

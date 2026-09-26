@@ -29,6 +29,7 @@ public:
 	void mouseMoveEvent(QMouseEvent *event) override;
 	void mouseReleaseEvent(QMouseEvent *event) override;
 	void closeEvent(QCloseEvent *event) override;
+	bool eventFilter(QObject *watched, QEvent *event) override;
 
 	Q_INVOKABLE
 	void processMessage(std::string message);
@@ -61,6 +62,7 @@ private:
 	// UI State
 	qint64 _mRequestedPlayerPosition = 0;
 	bool _mSeekPending = false;
+	double _mVideoAspectRatio = 16.0 / 9.0;
 	int ffmpegQueueCount = 0;
 	int ffmpegActiveCount = 0;
 	int rsyncQueueCount = 0;
@@ -120,6 +122,7 @@ private:
 	void _loadInPlayer(QString path);
 	void _selectSeekableAudioTrack();
 	void _populateAudioTrackCombo();
+	void _updateVideoWidgetHeight();
 	bool _mPopulatingAudioTrackCombo = false;
 	QString _vlcProgram;
 	QStringList _vlcArgs;

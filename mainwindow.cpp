@@ -39,6 +39,42 @@ QString q(const std::string& str)
     return QString::fromStdString(str);
 }
 
+// Formats a player position, in milliseconds, as "HH:MM:SS.mmm".
+static QString _formatPositionMs(qint64 ms) {
+    if (ms < 0) ms = 0;
+    qint64 hours = ms / 3600000;
+    qint64 minutes = (ms / 60000) % 60;
+    qint64 seconds = (ms / 1000) % 60;
+    qint64 millis = ms % 1000;
+    return q(std::format("{:02}:{:02}:{:02}.{:03}", hours, minutes, seconds, millis));
+}
+
+// Parses a user-entered position string into a millisecond count. Accepts
+// "HH:MM:SS.mmm" as well as shorter forms with the leading components
+// omitted ("MM:SS", "SS.mmm", ...) and a bare millisecond count. Returns
+// nullopt if the text isn't a plausible position.
+static std::optional<qint64> _parsePositionMs(const QString& text) {
+    QString s = text.trimmed();
+    if (s.isEmpty()) return std::nullopt;
+    if (!s.contains(':')) {
+        // Bare number: treat as milliseconds, for backwards compatibility
+        // with what this field used to display/accept.
+        bool ok = false;
+        qint64 ms = s.toLongLong(&ok);
+        if (!ok || ms < 0) return std::nullopt;
+        return ms;
+    }
+    QStringList parts = s.split(':');
+    if (parts.isEmpty() || parts.size() > 3) return std::nullopt;
+    while (parts.size() < 3) parts.prepend("0");
+    bool ok1 = false, ok2 = false, ok3 = false;
+    qint64 hours = parts[0].toLongLong(&ok1);
+    qint64 minutes = parts[1].toLongLong(&ok2);
+    double seconds = parts[2].toDouble(&ok3);
+    if (!ok1 || !ok2 || !ok3) return std::nullopt;
+    if (hours < 0 || minutes < 0 || minutes >= 60 || seconds < 0 || seconds >= 60) return std::nullopt;
+    return hours * 3600000 + minutes * 60000 + (qint64)std::llround(seconds * 1000.0);
+}
 
 void setMouseTrackingRecursive(QWidget *parent, bool enable) {
     if (!parent) return;
@@ -310,7 +346,6 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
         // title switches (many shows have consistent title cards at a
         // non-zero offset, which makes this useful for identification). A
         // match-scan "ts=" marker below overrides it for this title only.
-        qDebug() << "[pos-debug] handleTsSeek entry, index.isValid()=" << index.isValid() << "_mRequestedPlayerPosition=" << _mRequestedPlayerPosition;
         if (!index.isValid()) return;
         auto text = index.data(Qt::DisplayRole).toString().toStdString();
         size_t tsPos = text.find("ts=");
@@ -320,14 +355,12 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
             std::string tsStr = text.substr(tsPos + 3, endPos - (tsPos + 3));
             try {
                 _mRequestedPlayerPosition = std::stoll(tsStr);
-                qDebug() << "[pos-debug] handleTsSeek: ts= override, _mRequestedPlayerPosition=" << _mRequestedPlayerPosition;
             } catch (...) {}
         }
     };
 
     // When selecting an entry on the disks tree, load item in player.
     connect(ui->disksTree->selectionModel(), &QItemSelectionModel::selectionChanged, [this, handleTsSeek](const QItemSelection &selected, const QItemSelection &) {
-        qDebug() << "[pos-debug] disksTree selectionChanged, selected.indexes().isEmpty()=" << selected.indexes().isEmpty() << "_mRequestedPlayerPosition=" << _mRequestedPlayerPosition;
         if (_mCutModeActive) cancel_cut();
         if (!selected.indexes().isEmpty()) {
             auto index = selected.indexes().first();
@@ -496,6 +529,29 @@ MainWindow::MainWindow(QWidget *parent)
     player = new QMediaPlayer;
     player->setVideoOutput(ui->videoWidget);
     player->setAudioOutput(audioOutput);
+    ui->videoWidget->installEventFilter(this);
+    // QVideoWidget::sizeHint() reports the *decoded frame's* pixel size once
+    // a video is loaded (e.g. 1920x1080 for Blu-ray sources). Our height
+    // recompute below calls setFixedHeight(), which internally invalidates
+    // the layout and forces it to re-consult every sibling's sizeHint() -
+    // including that native-resolution one, which for a high-res source
+    // reserves way more horizontal space than the window actually has,
+    // permanently squeezing the tree panels to their minimum width with no
+    // room to give back. Ignoring the horizontal sizeHint keeps the video
+    // column taking only whatever width the layout has left over, same as
+    // before this widget ever reported a video-shaped preferred size.
+    {
+        auto pol = ui->videoWidget->sizePolicy();
+        pol.setHorizontalPolicy(QSizePolicy::Ignored);
+        ui->videoWidget->setSizePolicy(pol);
+    }
+    connect(player, &QMediaPlayer::metaDataChanged, [&]() {
+        auto resolution = player->metaData().value(QMediaMetaData::Resolution).toSize();
+        if (resolution.width() > 0 && resolution.height() > 0) {
+            _mVideoAspectRatio = (double)resolution.width() / resolution.height();
+            _updateVideoWidgetHeight();
+        }
+    });
     connect(player, &QMediaPlayer::durationChanged, [&](qint64 v) {
         // Seeking is handled in the mediaStatusChanged handler below, once
         // the backend actually reports the media as loaded/seekable.
@@ -506,8 +562,7 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(player, &QMediaPlayer::positionChanged, [&](qint64 v) {
         ui->videoSeek->setValue(v);
-        ui->seekPos->setText(q(std::format("{}", v)));
-        qDebug() << "[pos-debug] positionChanged v=" << v;
+        if (!ui->seekPos->hasFocus()) ui->seekPos->setText(_formatPositionMs(v));
     });
     // These are the only places the user directly moves the playhead, so
     // they're also the only places we update _mRequestedPlayerPosition
@@ -520,9 +575,8 @@ MainWindow::MainWindow(QWidget *parent)
     // apart from a real confirmation.
     connect(ui->videoSeek, &QSlider::sliderMoved, [&](int v) {
         player->setPosition(v);
-        ui->seekPos->setText(q(std::format("{}", (qint64)v)));
+        ui->seekPos->setText(_formatPositionMs(v));
         _mRequestedPlayerPosition = v;
-        qDebug() << "[pos-debug] sliderMoved v=" << v << "_mRequestedPlayerPosition=" << _mRequestedPlayerPosition;
     });
     connect(ui->seekFwd, &QPushButton::clicked, [&] {
         auto pos = player->position() + 42;
@@ -534,6 +588,20 @@ MainWindow::MainWindow(QWidget *parent)
         player->setPosition(pos);
         _mRequestedPlayerPosition = pos;
     });
+    // Manually entered position: seek when the user presses Enter.
+    connect(ui->seekPos, &QLineEdit::returnPressed, [&] {
+        auto parsed = _parsePositionMs(ui->seekPos->text());
+        auto pos = parsed.value_or(player->position());
+        auto maximum = player->duration();
+        if (maximum > 0) pos = std::clamp(pos, (qint64)0, maximum);
+        player->setPosition(pos);
+        ui->seekPos->setText(_formatPositionMs(pos));
+        _mRequestedPlayerPosition = pos;
+        // Release focus so the field goes back to tracking playback live
+        // (see the hasFocus() guard in the positionChanged handler above)
+        // instead of appearing frozen at the just-entered position.
+        ui->seekPos->clearFocus();
+    });
 
     // Media player, when the content loads, skip to requested position.
     connect(ui->audioTrackCombo, &QComboBox::currentIndexChanged, [&](int index) {
@@ -542,7 +610,6 @@ MainWindow::MainWindow(QWidget *parent)
     });
 
     connect(player, &QMediaPlayer::mediaStatusChanged, [&](QMediaPlayer::MediaStatus status) {
-        qDebug() << "[pos-debug] mediaStatusChanged status=" << status << "_mSeekPending=" << _mSeekPending << "_mRequestedPlayerPosition=" << _mRequestedPlayerPosition;
         if (status == QMediaPlayer::LoadedMedia || status == QMediaPlayer::BufferedMedia) {
             _selectSeekableAudioTrack();
             _populateAudioTrackCombo();
@@ -553,7 +620,6 @@ MainWindow::MainWindow(QWidget *parent)
                     if (maximum > 15000 && requested > maximum - 10000) {
                         requested = maximum - 10000;
                     }
-                    qDebug() << "[pos-debug] mediaStatusChanged: seeking to" << requested;
                     player->setPosition(requested);
                     // Don't clear _mSeekPending on the first LoadedMedia:
                     // this backend can spontaneously drop back into
@@ -1192,9 +1258,41 @@ void MainWindow::closeEvent(QCloseEvent *event)
     QMainWindow::closeEvent(event);
 }
 
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == ui->videoWidget && event->type() == QEvent::Resize) {
+        // Skip while the trees' drag-to-resize handle is active: videoWidget
+        // is a native (real X11) window, and its width already tracks the
+        // tree columns' widths via the layout, so every mouse-move tick of
+        // that drag was also triggering a native height resize here - the
+        // resulting resize churn fought with the drag and made it janky.
+        // Leave the widget's height alone mid-drag and snap it to the
+        // correct aspect-locked size once the drag ends (mouseReleaseEvent).
+        if (!appModel || !appModel->isDragActive()) {
+            _updateVideoWidgetHeight();
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+// Keeps the video widget's own bounding box locked to the loaded video's
+// aspect ratio (QVideoWidget itself always letterboxes internally, but we
+// don't want the widget's rectangle - and the space it claims in the layout
+// - to be taller than the video actually needs). setFixedHeight() pins the
+// widget's vertical size policy to Fixed, so the expanding spacer below it
+// in the layout absorbs whatever vertical space is left over, keeping the
+// player anchored to the top instead of stretching or centering.
+void MainWindow::_updateVideoWidgetHeight()
+{
+    int w = ui->videoWidget->width();
+    if (w <= 0 || _mVideoAspectRatio <= 0) return;
+    ui->videoWidget->setFixedHeight(qRound(w / _mVideoAspectRatio));
+}
+
 void MainWindow::mouseReleaseEvent(QMouseEvent *event)
 {
     appModel->resetDrag();
+    _updateVideoWidgetHeight();
 }
 
 void MainWindow::mouseMoveEvent(QMouseEvent *event)
@@ -1768,7 +1866,6 @@ void MainWindow::_populateAudioTrackCombo() {
 }
 
 void MainWindow::_loadInPlayer(QString path) {
-    qDebug() << "[pos-debug] _loadInPlayer(" << path << ") _mRequestedPlayerPosition=" << _mRequestedPlayerPosition;
     player->stop();
     ui->audioTrackCombo->clear();
     player->setSource(QUrl::fromLocalFile(path));
@@ -1784,6 +1881,13 @@ void MainWindow::processMessage(std::string message) {
         initial_load();
     } else if (message == "\"ClearTrees\"") {
         _clearTrees();
+    } else if (message == "\"CutSessionEnded\"") {
+        _mCutModeActive = false;
+        ui->cutBtn->hide();
+        ui->cutGroup->hide();
+        ui->cutSegmentsTable->setRowCount(0);
+        ui->videoSeek->setChapterMarksMs({});
+        ui->videoSeek->setCutPointMarksMs({});
     }
 
     // The message is (probably) JSON
@@ -2145,17 +2249,6 @@ void MainWindow::processMessage(std::string message) {
     } catch (...) {}
 
     try {
-        if (m.contains("CutSessionEnded")) {
-            _mCutModeActive = false;
-            ui->cutBtn->hide();
-            ui->cutGroup->hide();
-            ui->cutSegmentsTable->setRowCount(0);
-            ui->videoSeek->setChapterMarksMs({});
-            ui->videoSeek->setCutPointMarksMs({});
-        }
-    } catch (...) {}
-
-    try {
         if (m.contains("SetCutSegments")) {
             auto segments = m["SetCutSegments"]["segments"];
             ui->cutSegmentsTable->setRowCount(0);
@@ -2170,9 +2263,9 @@ void MainWindow::processMessage(std::string message) {
 
                 int row = ui->cutSegmentsTable->rowCount();
                 ui->cutSegmentsTable->insertRow(row);
-                ui->cutSegmentsTable->setItem(row, 0, new QTableWidgetItem(q(std::format("{}", startMs))));
-                ui->cutSegmentsTable->setItem(row, 1, new QTableWidgetItem(q(std::format("{}", endMs))));
-                ui->cutSegmentsTable->setItem(row, 2, new QTableWidgetItem(q(std::format("{}", lenMs))));
+                ui->cutSegmentsTable->setItem(row, 0, new QTableWidgetItem(_formatPositionMs(startMs)));
+                ui->cutSegmentsTable->setItem(row, 1, new QTableWidgetItem(_formatPositionMs(endMs)));
+                ui->cutSegmentsTable->setItem(row, 2, new QTableWidgetItem(_formatPositionMs(lenMs)));
                 ui->cutSegmentsTable->setItem(row, 3, new QTableWidgetItem(q(label)));
 
                 if (i < n - 1) cutPoints.append(endMs);
@@ -2197,6 +2290,31 @@ void MainWindow::processMessage(std::string message) {
         if (m.contains("FfmpegOutput")) {
             lastFfmpegOutput = m["FfmpegOutput"].get<std::string>();
             _updateFfmpegStatus();
+        }
+    } catch (...) {}
+
+    try {
+        if (m.contains("CutSegmentStarted")) {
+            auto index = m["CutSegmentStarted"]["index"].get<int>();
+            auto total = m["CutSegmentStarted"]["total"].get<int>();
+            currentEncodingFile = std::format("Cut Operation (segment {}/{})", index, total);
+            lastFfmpegOutput = "";
+            _updateFfmpegStatus();
+        }
+    } catch (...) {}
+
+    try {
+        if (m.contains("CutUploadTargets")) {
+            auto ids = m["CutUploadTargets"]["ids"].get<std::vector<std::string>>();
+            if (_rsyncAfterEncode && !ids.empty()) {
+                auto tvLoc = _embyTvLocation.toStdString();
+                auto movieLoc = _embyMovieLocation.toStdString();
+                for (auto& id : ids) {
+                    rsync_show(id.c_str(), tvLoc.c_str(), movieLoc.c_str());
+                    rsyncQueueCount++;
+                }
+                _updateRsyncStatus();
+            }
         }
     } catch (...) {}
 }

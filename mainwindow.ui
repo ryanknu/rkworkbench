@@ -370,12 +370,12 @@ Lookup...</string>
            <widget class="QLineEdit" name="seekPos">
             <property name="maximumSize">
              <size>
-              <width>100</width>
+              <width>120</width>
               <height>16777215</height>
              </size>
             </property>
             <property name="placeholderText">
-             <string>Time (ms)</string>
+             <string>HH:MM:SS.mmm</string>
             </property>
            </widget>
           </item>

@@ -1049,33 +1049,37 @@ fn handle_rsync_progress(stdout: std::process::ChildStdout, on_progress: &impl F
 // still claims the full runtime. Packet counting is unaffected by that,
 // since it doesn't rely on seeking or on the file's own Cues table.
 // Returns the encoded/source duration ratio, or None if it can't be determined.
+// Measures the encoded video's real extent as the timestamp of its last
+// packet, rather than inferring duration from packet-count * a nominal frame
+// rate. r_frame_rate is not reliable for that: on soft-telecined/NTSC-mastered
+// sources (common on Blu-ray) it can report the container's nominal 30000/1001
+// timebase while the true average frame rate is 24000/1001, a 1.25x
+// mismatch that made every complete encode look like it was truncated to
+// exactly 80% - a false failure, confirmed by checking the actual last-packet
+// timestamp against the source duration. Taking the max pts across every
+// packet (not just the last line) also sidesteps B-frame reordering, where
+// the last packet in file order isn't guaranteed to carry the latest PTS.
 fn probe_video_coverage_ratio(encoded_path: &std::path::Path, source_duration_secs: f64) -> Option<f64> {
     if source_duration_secs <= 0.0 {
         return None;
     }
 
     let output = std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-count_packets",
-               "-show_entries", "stream=nb_read_packets,r_frame_rate", "-of", "csv=p=0"])
+        .args(["-v", "error", "-select_streams", "v:0",
+               "-show_entries", "packet=pts_time", "-of", "csv=p=0"])
         .arg(encoded_path)
         .output()
         .ok()?;
 
     let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().next()?;
-    let mut parts = line.splitn(2, ',');
-    let frame_rate = parts.next()?;
-    let packet_count: f64 = parts.next()?.trim().parse().ok()?;
-
-    let mut fr_parts = frame_rate.splitn(2, '/');
-    let num: f64 = fr_parts.next()?.parse().ok()?;
-    let den: f64 = fr_parts.next().unwrap_or("1").parse().ok()?;
-    if num <= 0.0 {
+    let last_pts = text.lines()
+        .filter_map(|l| l.trim().parse::<f64>().ok())
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !last_pts.is_finite() {
         return None;
     }
 
-    let encoded_duration = packet_count * den / num;
-    Some(encoded_duration / source_duration_secs)
+    Some(last_pts / source_duration_secs)
 }
 
 // Runs a user-supplied mkvmerge command template (supporting ${video}, ${in},
@@ -2915,6 +2919,20 @@ fn compute_cut_segment_bounds(duration_ms: u64, cut_points_ms: &[u64]) -> Vec<(u
     bounds
 }
 
+/// Splits a stem like `"Title - Segment 1.2"` into `("Title", Some("1.2"))` so that re-cutting
+/// an already-cut, unassigned segment nests the numbering (e.g. `"Title - Segment 1.2.3"`)
+/// instead of stacking repeated `" - Segment N"` suffixes.
+fn split_segment_suffix(stem: &str) -> (&str, Option<&str>) {
+    const MARKER: &str = " - Segment ";
+    if let Some(idx) = stem.rfind(MARKER) {
+        let (base, rest) = (&stem[..idx], &stem[idx + MARKER.len()..]);
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return (base, Some(rest));
+        }
+    }
+    (stem, None)
+}
+
 fn build_cut_segments(media: &crate::media::MediaState, session: &crate::media::CutSession) -> Vec<CutSegmentInfo> {
     compute_cut_segment_bounds(session.duration_ms, &session.cut_points_ms)
         .into_iter()
@@ -3167,26 +3185,40 @@ pub fn process_cuts(media: &MediaState, command_str: String, on_progress: impl F
 
     let bounds = compute_cut_segment_bounds(session.duration_ms, &session.cut_points_ms);
     let source_stem = session.source_path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-    let source_parent = session.source_path.parent().map(|p| p.to_path_buf())
-        .unwrap_or_else(|| session.source_path.clone());
+    let (segment_base, segment_prefix) = split_segment_suffix(&source_stem);
+    let segment_base = segment_base.to_string();
+    let segment_prefix = segment_prefix.map(str::to_string);
+    let lost_found_dir = {
+        let m = unlock_media!(media);
+        m.media_dir.join("Lost & Found")
+    };
+    if let Err(e) = fs::create_dir_all(&lost_found_dir) {
+        on_progress(UiEvent::FfmpegOutput(format!("Error: failed to create {}: {:?}", lost_found_dir.display(), e)));
+        return vec![];
+    }
 
     let mut all_succeeded = true;
     let mut unassigned_counter = 0usize;
+    let mut upload_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let total_segments = bounds.len();
 
     for (index, (start_ms, end_ms)) in bounds.into_iter().enumerate() {
+        on_progress(UiEvent::CutSegmentStarted { index: index + 1, total: total_segments });
+
         let assignment = session.assignments.get(&index).cloned();
 
-        let dest_path: Option<PathBuf> = match &assignment {
+        // Second element, when present, is the show/film id to rsync after a successful encode.
+        let dest: Option<(PathBuf, Option<String>)> = match &assignment {
             Some(MappableMediaId::TvEpisode(ep_id)) => {
                 let m = unlock_media!(media);
                 let info = {
                     let episodes = m.tv_show_episodes.borrow();
                     episodes.iter().find(|e| e.id == *ep_id)
-                        .and_then(|e| m.tv_show_key(&e.show_id).map(|sk| (sk, e.series_key.clone())))
+                        .and_then(|e| m.tv_show_key(&e.show_id).map(|sk| (sk, e.series_key.clone(), e.show_id.0.clone())))
                 };
                 match info {
-                    Some((show_key, series_key)) => {
-                        Some(m.media_dir.join("output").join(show_key).join(format!("{}.mkv", series_key)))
+                    Some((show_key, series_key, show_id)) => {
+                        Some((m.media_dir.join("output").join(show_key).join(format!("{}.mkv", series_key)), Some(show_id)))
                     }
                     None => {
                         on_progress(UiEvent::FfmpegOutput(format!("Error: could not resolve TV episode for segment {}", index)));
@@ -3197,12 +3229,13 @@ pub fn process_cuts(media: &MediaState, command_str: String, on_progress: impl F
             }
             Some(MappableMediaId::FilmVideo(fv_id)) => {
                 let m = unlock_media!(media);
-                let rel = m.film_videos.borrow().iter().find(|v| v.id == *fv_id).map(|v| v.get_ideal_storage_path());
+                let rel = m.film_videos.borrow().iter().find(|v| v.id == *fv_id)
+                    .map(|v| (v.get_ideal_storage_path(), v.film_id.0.clone()));
                 match rel {
-                    Some(parts) => {
+                    Some((parts, film_id)) => {
                         let mut p = m.media_dir.join("output");
                         for part in parts { p = p.join(part); }
-                        Some(p)
+                        Some((p, Some(film_id)))
                     }
                     None => {
                         on_progress(UiEvent::FfmpegOutput(format!("Error: could not resolve film video for segment {}", index)));
@@ -3213,11 +3246,15 @@ pub fn process_cuts(media: &MediaState, command_str: String, on_progress: impl F
             }
             None => {
                 unassigned_counter += 1;
-                Some(source_parent.join(format!("{} - Cut {}.mkv", source_stem, unassigned_counter)))
+                let label = match &segment_prefix {
+                    Some(prefix) => format!("{}.{}", prefix, unassigned_counter),
+                    None => unassigned_counter.to_string(),
+                };
+                Some((lost_found_dir.join(format!("{} - Segment {}.mkv", segment_base, label)), None))
             }
         };
 
-        let Some(dest_path) = dest_path else { continue; };
+        let Some((dest_path, upload_id)) = dest else { continue; };
 
         if dest_path.exists() {
             on_progress(UiEvent::FfmpegOutput(format!(
@@ -3232,7 +3269,13 @@ pub fn process_cuts(media: &MediaState, command_str: String, on_progress: impl F
         if let Err(e) = run_ffmpeg_segment(&session.source_path, &dest_path, start_ms, end_ms, &command_str, &on_progress) {
             on_progress(UiEvent::FfmpegOutput(format!("Error: segment {} failed: {}", index, e)));
             all_succeeded = false;
+        } else if let Some(id) = upload_id {
+            upload_ids.insert(id);
         }
+    }
+
+    if !upload_ids.is_empty() {
+        on_progress(UiEvent::CutUploadTargets { ids: upload_ids.into_iter().collect() });
     }
 
     if all_succeeded {
