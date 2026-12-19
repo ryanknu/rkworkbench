@@ -77,7 +77,6 @@ pub(crate) struct TreeItem {
     pub(crate) parent_text: String,
     #[serde(flatten)]
     pub(crate) label: RowLabel,
-    pub(crate) size: Option<String>,
     pub(crate) status: ItemStatus,
 }
 
@@ -159,6 +158,21 @@ pub enum UiEvent {
         total: usize,
     },
     /// Identified files that have no DVD / Blu-ray / 4K edition yet.
+    /// A TMDB ID turned out to be both a film and a TV show; the user picks which to import.
+    ChooseTmdbMatch {
+        tmdb_id: String,
+        film: crate::tmdb::TmdbPreview,
+        tv: crate::tmdb::TmdbPreview,
+        skip_season_0: bool,
+        skip_special_features: bool,
+    },
+    /// Every file under the media directory, for the File Inventory dialog.
+    FileInventory {
+        entries: Vec<InventoryEntry>,
+    },
+    InventoryFileDeleted {
+        id: String,
+    },
     UnformattedTitles {
         count: usize,
     },
@@ -169,6 +183,16 @@ pub enum UiEvent {
     CutUploadTargets {
         ids: Vec<String>,
     },
+}
+
+#[derive(Serialize)]
+pub struct InventoryEntry {
+    pub id: String,
+    /// Relative to the media directory.
+    pub path: String,
+    pub size: u64,
+    /// Garbage collection would delete this file.
+    pub collectable: bool,
 }
 
 #[derive(Serialize)]
@@ -213,9 +237,8 @@ enum Mode {
 /// Mapped media shouldn't appear in the media tree but rather a colored entry on the media tree.
 pub fn build_files_tree(state: &MediaState) -> Vec<UiEvent> {
     let confirmed = state.confirmed_plays.borrow();
-    let rsynced = state.rsynced_paths.borrow();
     state.file_backed_titles().iter().filter(|n| !n.is_mapped() && !state.is_in_originals_dir(n.path())).map(|file| {
-        let status = if file.marked_for_deletion(&confirmed, &rsynced, &state.media_dir) {
+        let status = if file.marked_for_deletion(&confirmed, &state.media_dir) {
             if file.file_name.contains(".d") { ItemStatus::Condemned } else { ItemStatus::Garbage }
         } else {
             ItemStatus::Idle
@@ -228,17 +251,11 @@ pub fn build_files_tree(state: &MediaState) -> Vec<UiEvent> {
                 parent_id: None,
                 parent_text: file.collection().to_owned(),
                 label: RowLabel::plain(file.name()),
-                size: None,
                 status,
             },
             after: None,
         }
     }).collect()
-}
-
-fn format_gib_size(bytes: u64) -> String {
-    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    format!("{:.1}G", gib)
 }
 
 pub fn build_tv_shows_tree(state: &MediaState) -> Vec<UiEvent> {
@@ -253,7 +270,6 @@ pub fn build_tv_shows_tree(state: &MediaState) -> Vec<UiEvent> {
                 parent_id: Some(episode.show_id.0.clone()),
                 parent_text: episode.show_name.clone(),
                 label: RowLabel::episode(episode),
-                size: None,
                 status,
             },
             after: None,
@@ -273,69 +289,6 @@ pub fn build_films_tree(state: &MediaState) -> Vec<UiEvent> {
                 parent_id: Some(film.film_id.0.clone()),
                 parent_text: film.film_name.clone(),
                 label: RowLabel::film_video(film),
-                size: None,
-                status,
-            },
-            after: None,
-        }
-    }).collect()
-}
-
-/// Same as `build_tv_shows_tree`, but sorted by total on-disk footprint (encoded +
-/// original backup) descending, and labelled with that total instead of just the
-/// encoded size. Used by the "File Inventory" view to surface what's actually
-/// consuming disk space, since `originals/` backups are otherwise invisible.
-pub fn build_tv_shows_tree_by_disk_usage(state: &MediaState) -> Vec<UiEvent> {
-    let episodes = state.tv_show_episodes();
-    let mut items: Vec<_> = episodes.iter().map(|episode| {
-        let id = MappableMediaId::TvEpisode(episode.id.clone());
-        let size = state.get_total_disk_file_size(&id).unwrap_or(0);
-        (episode, id, size)
-    }).collect();
-    items.retain(|(_, _, size)| *size > 0);
-    items.sort_by(|a, b| b.2.cmp(&a.2));
-
-    items.into_iter().map(|(episode, id, size)| {
-        let status = if state.is_confirmed_play(&id) { ItemStatus::Confirmed } else { ItemStatus::OnDisk };
-
-        UiEvent::AddTreeItem {
-            tree: Tree::TvShows,
-            item: TreeItem {
-                id: episode.id().to_owned(),
-                parent_id: Some(episode.show_id.0.clone()),
-                parent_text: episode.show_name.clone(),
-                label: RowLabel::episode(episode),
-                size: Some(format_gib_size(size)),
-                status,
-            },
-            after: None,
-        }
-    }).collect()
-}
-
-/// Same as `build_films_tree`, but sorted by total on-disk footprint descending. See
-/// `build_tv_shows_tree_by_disk_usage`.
-pub fn build_films_tree_by_disk_usage(state: &MediaState) -> Vec<UiEvent> {
-    let videos = state.film_videos();
-    let mut items: Vec<_> = videos.iter().map(|film| {
-        let id = MappableMediaId::FilmVideo(film.id.clone());
-        let size = state.get_total_disk_file_size(&id).unwrap_or(0);
-        (film, id, size)
-    }).collect();
-    items.retain(|(_, _, size)| *size > 0);
-    items.sort_by(|a, b| b.2.cmp(&a.2));
-
-    items.into_iter().map(|(film, id, size)| {
-        let status = if state.is_confirmed_play(&id) { ItemStatus::Confirmed } else { ItemStatus::OnDisk };
-
-        UiEvent::AddTreeItem {
-            tree: Tree::Films,
-            item: TreeItem {
-                id: film.id().to_owned(),
-                parent_id: Some(film.film_id.0.clone()),
-                parent_text: film.film_name.clone(),
-                label: RowLabel::film_video(film),
-                size: Some(format_gib_size(size)),
                 status,
             },
             after: None,
@@ -345,10 +298,9 @@ pub fn build_films_tree_by_disk_usage(state: &MediaState) -> Vec<UiEvent> {
 
 pub fn get_garbage_size(state: &MediaState) -> UiEvent {
     let confirmed = state.confirmed_plays.borrow();
-    let rsynced = state.rsynced_paths.borrow();
     UiEvent::ChangeGarbageSize {
         size: state.file_backed_titles().iter()
-            .filter(|t| t.marked_for_deletion(&confirmed, &rsynced, &state.media_dir))
+            .filter(|t| t.marked_for_deletion(&confirmed, &state.media_dir))
             .fold(0u64, |t, a| t + a.size())
     }
 }
@@ -392,7 +344,7 @@ pub(crate) fn get_add_tree_item_for_film(state: &MediaState, id: String, parent_
 
     UiEvent::AddTreeItem {
         tree: Tree::Films,
-        item: TreeItem { id, parent_id: Some(parent_id), parent_text: film_name, label, size: None, status },
+        item: TreeItem { id, parent_id: Some(parent_id), parent_text: film_name, label, status },
         after: None
     }
 }
@@ -403,7 +355,7 @@ pub(crate) fn get_add_tree_item_for_tv_show(state: &MediaState, id: String, pare
 
     UiEvent::AddTreeItem {
         tree: Tree::TvShows,
-        item: TreeItem { id, parent_id: Some(parent_id), parent_text: show_name, label, size: None, status },
+        item: TreeItem { id, parent_id: Some(parent_id), parent_text: show_name, label, status },
         after: None
     }
 }

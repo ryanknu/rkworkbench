@@ -662,25 +662,6 @@ impl MediaState {
         })
     }
 
-    /// Total disk footprint for a mapped item: the encoded file in `output/` plus its
-    /// pre-encode backup in `originals/`, if one is still kept around.
-    pub fn get_total_disk_file_size(&self, id: &MappableMediaId) -> Option<u64> {
-        let titles = self.file_backed_titles.borrow();
-        self.get_title_id_for_mappable(id).and_then(|tid| {
-            titles.iter().find(|t| t.id == tid && self.is_in_output_dir(&t.path)).map(|t| {
-                let mut total = t.file_size;
-                let out_dir = self.media_dir.join("output");
-                if let Ok(rel) = t.path.strip_prefix(&out_dir) {
-                    let original_path = self.media_dir.join("originals").join(rel);
-                    if let Ok(meta) = std::fs::metadata(&original_path) {
-                        total += meta.len();
-                    }
-                }
-                total
-            })
-        })
-    }
-
     pub fn get_title_id_for_mappable(&self, id: &MappableMediaId) -> Option<FileBackedTitleId> {
         let titles = self.file_backed_titles.borrow();
         titles.iter().find(|title| {
@@ -960,11 +941,9 @@ impl FileBackedTitle {
 
     /// A file is garbage once it's a `.d`-marked leftover, or once the encoded copy it
     /// corresponds to (itself, if this *is* the encoded copy, or its `output/`
-    /// counterpart, if this is an `originals/` backup) has both a confirmed play and a
-    /// logged successful rsync. Requiring the rsync log, not just the confirmed play,
-    /// means a title verified locally but never actually uploaded won't be wiped out
-    /// with no remaining copy anywhere.
-    pub fn marked_for_deletion(&self, confirmed_plays: &HashSet<PathBuf>, rsynced_paths: &HashSet<PathBuf>, media_dir: &Path) -> bool {
+    /// counterpart, if this is an `originals/` backup) has a confirmed play. Whether it was
+    /// ever uploaded isn't considered.
+    pub fn marked_for_deletion(&self, confirmed_plays: &HashSet<PathBuf>, media_dir: &Path) -> bool {
         if self.file_name.contains(".d") {
             return true;
         }
@@ -981,7 +960,7 @@ impl FileBackedTitle {
         };
 
         match output_path {
-            Some(output_path) => confirmed_plays.contains(&output_path) && rsynced_paths.contains(&output_path),
+            Some(output_path) => confirmed_plays.contains(&output_path),
             None => false,
         }
     }

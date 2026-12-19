@@ -44,23 +44,7 @@
        </widget>
       </item>
       <item>
-       <widget class="QTreeView" name="showsTree">
-        <property name="minimumSize">
-         <size>
-          <width>200</width>
-          <height>0</height>
-         </size>
-        </property>
-        <property name="maximumSize">
-         <size>
-          <width>280</width>
-          <height>16777215</height>
-         </size>
-        </property>
-       </widget>
-      </item>
-      <item>
-       <widget class="QTreeView" name="filmsTree">
+       <widget class="QTreeView" name="identifiedTree">
         <property name="minimumSize">
          <size>
           <width>200</width>
@@ -235,25 +219,6 @@ Inventory</string>
             </property>
             <property name="text">
              <string>Settings...</string>
-            </property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QPushButton" name="tmdbModeBtn">
-            <property name="minimumSize">
-             <size>
-              <width>100</width>
-              <height>100</height>
-             </size>
-            </property>
-            <property name="maximumSize">
-             <size>
-              <width>100</width>
-              <height>100</height>
-             </size>
-            </property>
-            <property name="text">
-             <string>TV</string>
             </property>
            </widget>
           </item>

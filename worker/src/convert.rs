@@ -1,4 +1,13 @@
 use crate::media::{Film, FilmId, FilmVideo, FilmVideoId, TvEpisodeId, TvShow, TvShowEpisode, TvShowId};
+/// ` (YYYY)` from a TMDB date, or nothing when TMDB has no (or a malformed) date, which
+/// happens for incomplete entries. Emby accepts folder names without a year.
+fn year_suffix(date: &str) -> String {
+    match date.get(0..4) {
+        Some(year) if year.bytes().all(|b| b.is_ascii_digit()) => format!(" ({})", year),
+        _ => String::new(),
+    }
+}
+
 use crate::tmdb::{TmdbFilm, TmdbFilmVideo, TmdbTvShow, TmdbTvShowEpisode};
 
 impl From<TmdbFilm> for Film {
@@ -11,7 +20,7 @@ impl From<TmdbFilm> for Film {
             original_language: value.original_language.clone(),
             release_date: value.release_date.clone(),
             runtime: value.runtime,
-            film_key: format!("{} ({}) [tmdb={}]", value.original_title, &value.release_date[0..4], value.id),
+            film_key: format!("{}{} [tmdb={}]", value.original_title, year_suffix(&value.release_date), value.id),
             poster_path: value.poster_path,
         }
     }
@@ -20,7 +29,7 @@ impl From<TmdbFilm> for Film {
 impl From<TmdbTvShow> for TvShow {
     fn from(value: TmdbTvShow) -> Self {
         TvShow {
-            show_key: format!("{} ({}) [tmdb={}]", value.original_name, &value.first_air_date[0..4], value.id),
+            show_key: format!("{}{} [tmdb={}]", value.original_name, year_suffix(&value.first_air_date), value.id),
             id: TvShowId(value.id.to_string()),
             tmdb_id: value.id,
             name: value.name,
@@ -118,5 +127,17 @@ impl TvShowEpisodeBuilder {
             still_hash: std::sync::Arc::new(std::sync::Mutex::new(None)),
             version: None,
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::year_suffix;
+
+    #[test]
+    fn year_suffix_tolerates_incomplete_dates() {
+        assert_eq!(year_suffix("1999-03-31"), " (1999)");
+        assert_eq!(year_suffix(""), "");
+        assert_eq!(year_suffix("19"), "");
+        assert_eq!(year_suffix("TBA!"), "");
     }
 }

@@ -153,7 +153,6 @@ void TreeItemDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
     const QString status = TreeRole::itemStatus(index);
     const QString title = index.data(TreeRole::Title).toString();
     const QString tag = index.data(TreeRole::Tag).toString();
-    const QString size = index.data(TreeRole::Size).toString();
     const QString note = index.data(TreeRole::Note).toString();
     const bool showFormats = index.data(TreeRole::ShowFormats).toBool();
 
@@ -180,15 +179,6 @@ void TreeItemDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
         painter->setPen(selected ? textColor : kPresent);
         const int w = QFontMetrics(painter->font()).horizontalAdvance(QStringLiteral("✓"));
         painter->drawText(QRect(right - w, r.top(), w, tfm.height()), Qt::AlignVCenter | Qt::AlignRight, QStringLiteral("✓"));
-        right -= w + 8;
-    }
-    if (!size.isEmpty()) {
-        const QFont sizeFont = scaled(opt.font, 0.95);
-        painter->setFont(sizeFont);
-        QColor c = textColor; c.setAlpha(170);
-        painter->setPen(c);
-        const int w = QFontMetrics(sizeFont).horizontalAdvance(size);
-        painter->drawText(QRect(right - w, r.top(), w, tfm.height()), Qt::AlignVCenter | Qt::AlignRight, size);
         right -= w + 8;
     }
     painter->setFont(titleFont);

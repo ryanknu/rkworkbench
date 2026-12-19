@@ -78,7 +78,30 @@ pub struct TmdbTvShowSeason {
     pub(crate) episodes: Vec<TmdbTvShowEpisode>,
 }
 
+/// Just enough about a TMDB film or show to tell the user which one an ID refers to.
+#[derive(Debug, Serialize)]
+pub struct TmdbPreview {
+    pub name: String,
+    pub year: String,
+    pub overview: String,
+}
+
 impl TmdbCache {
+    /// Looks up `/<kind>/<id>` (kind is "movie" or "tv") without caching anything, so that
+    /// an ID that turns out to be the wrong kind leaves no trace. `None` if TMDB has nothing there.
+    pub fn peek(&self, api_key: &str, kind: &str, tmdb_id: &str) -> Option<TmdbPreview> {
+        let url = format!("{}/{kind}/{tmdb_id}", self.tmdb_base_url);
+        let body = ureq::get(&url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .call().ok()?
+            .body_mut()
+            .read_to_vec().ok()?;
+        let json: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        let text = |key: &str| json.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+        let (name, date) = if kind == "movie" { (text("title"), text("release_date")) } else { (text("name"), text("first_air_date")) };
+        Some(TmdbPreview { name, year: date.chars().take(4).collect(), overview: text("overview") })
+    }
+
     /// Iterate over the cache directory and yield each file entry.
     pub fn iterate_cache(&self) -> impl Iterator<Item = TmdbItem> {
         WalkDir::new(&self.dir).into_iter().filter_map(|e| e.ok())

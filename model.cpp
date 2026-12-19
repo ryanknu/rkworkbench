@@ -8,23 +8,11 @@ namespace fs = std::filesystem;
 
 AppModel::AppModel(std::string outDir)
 {
-    // Defaults
-    _mTmdbMode = TV;
-
     // Set up config directory
     auto home = getenv("HOME");
     _mHomeDirPath = fs::path(home);
 	_mConfigDirPath = _mHomeDirPath / ".config" / "rkworkbench";
     _readWorkingDir(outDir);
-}
-
-void AppModel::toggleTmdbMode()
-{
-    _mTmdbMode = _mTmdbMode == TV ? FILM : TV;
-}
-
-std::string AppModel::tmdbMode() const {
-    return _mTmdbMode == TV ? "TV" : "Film";
 }
 
 std::string AppModel::workingDirPath() const {

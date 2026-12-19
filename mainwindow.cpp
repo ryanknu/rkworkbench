@@ -16,6 +16,10 @@
 #include <QMessageBox>
 #include <QPixmap>
 #include <QSettings>
+#include <QShortcut>
+#include <QHeaderView>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
 #include <QDateTime>
 #include <fstream>
 #include <string>
@@ -91,17 +95,155 @@ void setMouseTrackingRecursive(QWidget *parent, bool enable) {
     }
 }
 
-void MainWindow::_addTreeItem(std::string treeName, std::string id, std::string parentId, std::string parentText, const nlohmann::json &item) {
-    auto tree = ui->showsTree;
-    if (treeName == "Files") {
-        tree = ui->disksTree;
-    } else if (treeName == "Films") {
-        tree = ui->filmsTree;
+// The identified tree is two root rows, Films and TV Shows, with everything else beneath them.
+// Rows are therefore: category (depth 0), show / film (1), episode / video (2).
+static bool isCategory(const QModelIndex &i) { return i.isValid() && !i.parent().isValid(); }
+static bool isLeaf(const QModelIndex &i) { return i.isValid() && i.parent().isValid() && i.parent().parent().isValid(); }
+static bool isTvIndex(QModelIndex i) {
+    while (i.parent().isValid()) i = i.parent();
+    return i.data(TreeRole::Category).toString() == "TvShows";
+}
+
+static QString humanSize(quint64 bytes) {
+    const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    double v = double(bytes);
+    int u = 0;
+    while (v >= 1024.0 && u < 4) { v /= 1024.0; ++u; }
+    return u == 0 ? QString("%1 B").arg(bytes) : QString("%1 %2").arg(v, 0, 'f', 2).arg(units[u]);
+}
+
+void MainWindow::_updateInventorySummary() {
+    if (!_inventoryTable || !_inventorySummary) return;
+    quint64 total = 0, collectable = 0;
+    int collectableCount = 0;
+    for (int r = 0; r < _inventoryTable->rowCount(); ++r) {
+        auto *sizeItem = _inventoryTable->item(r, 1);
+        quint64 size = sizeItem->data(Qt::UserRole + 1).toULongLong();
+        total += size;
+        if (sizeItem->data(Qt::UserRole + 2).toBool()) { collectable += size; ++collectableCount; }
     }
+    _inventorySummary->setText(QString("%1 files, %2 total. Garbage collection would remove %3 of them (%4).")
+        .arg(_inventoryTable->rowCount()).arg(humanSize(total)).arg(collectableCount).arg(humanSize(collectable)));
+}
+
+// A flat list of every file under the media directory: what garbage collection would remove
+// first, then everything else, each by size descending, so redundant copies stand out.
+void MainWindow::_showFileInventory(const nlohmann::json &entries) {
+    if (!_inventoryDialog) {
+        auto *dlg = new QDialog(this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->setWindowTitle("File Inventory");
+        dlg->resize(960, 600);
+        _inventoryDialog = dlg;
+
+        auto *layout = new QVBoxLayout(dlg);
+        _inventorySummary = new QLabel(dlg);
+        layout->addWidget(_inventorySummary);
+
+        auto *table = new QTableWidget(0, 3, dlg);
+        _inventoryTable = table;
+        table->setHorizontalHeaderLabels({ "Garbage", "Size", "File" });
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setAlternatingRowColors(true);
+        table->setShowGrid(false);
+        table->verticalHeader()->hide();
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        layout->addWidget(table);
+
+        auto *buttons = new QHBoxLayout();
+        auto *deleteBtn = new QPushButton("Delete Selected...", dlg);
+        deleteBtn->setEnabled(false);
+        auto *closeBtn = new QPushButton("Close", dlg);
+        buttons->addWidget(deleteBtn);
+        buttons->addStretch();
+        buttons->addWidget(closeBtn);
+        layout->addLayout(buttons);
+
+        connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::close);
+        connect(table, &QTableWidget::itemSelectionChanged, dlg, [table, deleteBtn]() {
+            deleteBtn->setEnabled(!table->selectionModel()->selectedRows().isEmpty());
+        });
+
+        auto deleteSelected = [this, table, dlg]() {
+            auto rows = table->selectionModel()->selectedRows();
+            if (rows.isEmpty()) return;
+            quint64 total = 0;
+            QStringList paths;
+            std::vector<std::string> ids;
+            for (const auto &r : rows) {
+                total += table->item(r.row(), 1)->data(Qt::UserRole + 1).toULongLong();
+                paths << table->item(r.row(), 2)->text();
+                ids.push_back(table->item(r.row(), 2)->data(Qt::UserRole).toString().toStdString());
+            }
+            QMessageBox box(QMessageBox::Warning, "Delete files",
+                QString("Permanently delete %1 file(s), %2? This can't be undone.").arg(rows.size()).arg(humanSize(total)),
+                QMessageBox::Yes | QMessageBox::No, dlg);
+            box.setDefaultButton(QMessageBox::No);
+            box.setDetailedText(paths.join("\n"));
+            if (box.exec() != QMessageBox::Yes) return;
+            for (const auto &id : ids) delete_inventory_file(id.c_str());
+        };
+        connect(deleteBtn, &QPushButton::clicked, dlg, deleteSelected);
+        auto *deleteKey = new QShortcut(QKeySequence::Delete, table);
+        deleteKey->setContext(Qt::WidgetShortcut);
+        connect(deleteKey, &QShortcut::activated, dlg, deleteSelected);
+    }
+
+    auto *table = _inventoryTable;
+    table->setRowCount(0);
+    for (const auto &entry : entries) {
+        int row = table->rowCount();
+        table->insertRow(row);
+        bool collectable = entry["collectable"].get<bool>();
+        quint64 size = entry["size"].get<std::uint64_t>();
+
+        auto *gc = new QTableWidgetItem(collectable ? "Yes" : "");
+        auto *sizeItem = new QTableWidgetItem(humanSize(size));
+        sizeItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        sizeItem->setData(Qt::UserRole + 1, QVariant::fromValue(size));
+        sizeItem->setData(Qt::UserRole + 2, collectable);
+        auto *path = new QTableWidgetItem(q(entry["path"].get<std::string>()));
+        path->setData(Qt::UserRole, q(entry["id"].get<std::string>()));
+        if (collectable) {
+            for (auto *item : { gc, sizeItem, path }) item->setForeground(QColor(220, 60, 60));
+        }
+        table->setItem(row, 0, gc);
+        table->setItem(row, 1, sizeItem);
+        table->setItem(row, 2, path);
+    }
+    _updateInventorySummary();
+    _inventoryDialog->show();
+    _inventoryDialog->raise();
+    _inventoryDialog->activateWindow();
+}
+
+void MainWindow::_resetIdentifiedRoots() {
+    auto* model = dynamic_cast<QStandardItemModel *>(ui->identifiedTree->model());
+    model->removeRows(0, model->rowCount());
+    for (auto [label, key] : { std::pair{"Films", "Films"}, std::pair{"TV Shows", "TvShows"} }) {
+        auto root = new QStandardItem(label);
+        root->setData(key, TreeRole::Category);
+        root->setSelectable(false);
+        model->invisibleRootItem()->appendRow(root);
+    }
+    ui->identifiedTree->expandAll();
+}
+
+void MainWindow::_addTreeItem(std::string treeName, std::string id, std::string parentId, std::string parentText, const nlohmann::json &item) {
+    auto tree = treeName == "Files" ? ui->disksTree : ui->identifiedTree;
 
     // Find or create parent
     auto* model = dynamic_cast<QStandardItemModel *>(tree->model());
-    auto items = model->findItems(parentText.data());
+    QStandardItem* container = model->invisibleRootItem();
+    if (treeName != "Files") container = model->item(treeName == "Films" ? 0 : 1);
+    QList<QStandardItem*> items;
+    for (int i = 0; i < container->rowCount(); ++i) {
+        if (container->child(i)->text() == q(parentText)) items.append(container->child(i));
+    }
     QStandardItem* parent;
     if (items.empty()) {
         parent = new QStandardItem(parentText.data());
@@ -109,8 +251,7 @@ void MainWindow::_addTreeItem(std::string treeName, std::string id, std::string 
         if (!parentId.empty()) {
             parent->setData(q(parentId.data()), Qt::UserRole);
         }
-        model->invisibleRootItem()
-            ->appendRow(parent);
+        container->appendRow(parent);
     } else {
         parent = items.at(0);
         if (!parentId.empty() && parent->data(Qt::UserRole).toString().isEmpty()) {
@@ -133,7 +274,6 @@ void MainWindow::_addTreeItem(std::string treeName, std::string id, std::string 
     row->setData(text, Qt::UserRole + 2);
     row->setData(title, TreeRole::Title);
     row->setData(tag, TreeRole::Tag);
-    row->setData(optString("size"), TreeRole::Size);
     row->setData(optString("format"), TreeRole::Format);
     row->setData(item["show_formats"].get<bool>(), TreeRole::ShowFormats);
     row->setData(q(item["status"].get<std::string>()), TreeRole::Status);
@@ -168,28 +308,23 @@ void MainWindow::_addTreeItem(std::string treeName, std::string id, std::string 
 }
 
 void MainWindow::_removeTreeItemById(std::string treeName, std::string id) {
-    auto tree = ui->showsTree;
-    if (treeName == "Files") {
-        tree = ui->disksTree;
-    } else if (treeName == "Films") {
-        tree = ui->filmsTree;
-    }
+    auto tree = treeName == "Files" ? ui->disksTree : ui->identifiedTree;
 
     auto* model = dynamic_cast<QStandardItemModel *>(tree->model());
     auto items = model->match(model->index(0, 0), Qt::UserRole, q(id), 1, Qt::MatchExactly | Qt::MatchRecursive);
 
     if (!items.empty() && items.at(0).isValid()) {
-        auto index = items.at(0);
-        auto parentIndex = index.parent();
-        if (parentIndex.isValid()) {
-            auto* parentItem = model->itemFromIndex(parentIndex);
-            _detachEdition(tree, model, model->itemFromIndex(index));
-            parentItem->removeRow(index.row());
-            if (parentItem->rowCount() == 0) {
-                model->removeRow(parentItem->row());
-            }
-        } else {
-            model->removeRow(index.row());
+        auto item = model->itemFromIndex(items.at(0));
+        auto* parentItem = item->parent();
+        if (!parentItem) {
+            model->removeRow(item->row());
+            return;
+        }
+        _detachEdition(tree, model, item);
+        parentItem->removeRow(item->row());
+        // A show or film with nothing left goes too, but never the Films / TV Shows roots.
+        if (parentItem->rowCount() == 0 && parentItem->parent()) {
+            parentItem->parent()->removeRow(parentItem->row());
         }
     }
 }
@@ -232,12 +367,7 @@ void MainWindow::_detachEdition(QTreeView *tree, QStandardItemModel *model, QSta
 }
 
 void MainWindow::_updateTreeItem(std::string treeName, std::string id, std::string status) {
-    auto tree = ui->showsTree;
-    if (treeName == "Files") {
-        tree = ui->disksTree;
-    } else if (treeName == "Films") {
-        tree = ui->filmsTree;
-    }
+    auto tree = treeName == "Files" ? ui->disksTree : ui->identifiedTree;
 
     auto* model = dynamic_cast<QStandardItemModel *>(tree->model());
     auto items = model->match(model->index(0, 0), Qt::UserRole, q(id), 1, Qt::MatchExactly | Qt::MatchRecursive);
@@ -268,12 +398,7 @@ void MainWindow::_updateTreeItem(std::string treeName, std::string id, std::stri
 }
 
 void MainWindow::_selectTreeItem(std::string treeName, std::string id) {
-    auto tree = ui->showsTree;
-    if (treeName == "Files") {
-        tree = ui->disksTree;
-    } else if (treeName == "Films") {
-        tree = ui->filmsTree;
-    }
+    auto tree = treeName == "Files" ? ui->disksTree : ui->identifiedTree;
 
     auto* model = dynamic_cast<QStandardItemModel *>(tree->model());
     auto items = model->match(model->index(0, 0), Qt::UserRole, q(id), 1, Qt::MatchExactly | Qt::MatchRecursive);
@@ -292,8 +417,8 @@ void MainWindow::_selectTreeItem(std::string treeName, std::string id) {
         tree->selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         tree->setCurrentIndex(index);
         tree->scrollTo(index);
-        if (index.parent().isValid()) {
-            tree->setExpanded(index.parent(), true);
+        for (auto p = index.parent(); p.isValid(); p = p.parent()) {
+            tree->setExpanded(p, true);
         }
     }
 }
@@ -307,10 +432,7 @@ void MainWindow::_changeGarbageSize(std::uint64_t size) {
 void MainWindow::_clearTrees() {
     auto* disksModel = dynamic_cast<QStandardItemModel *>(ui->disksTree->model());
     disksModel->removeRows(0, disksModel->rowCount());
-    auto* showsModel = dynamic_cast<QStandardItemModel *>(ui->showsTree->model());
-    showsModel->removeRows(0, showsModel->rowCount());
-    auto* filmsModel = dynamic_cast<QStandardItemModel *>(ui->filmsTree->model());
-    filmsModel->removeRows(0, filmsModel->rowCount());
+    _resetIdentifiedRoots();
 
     _clearMetadataPanel();
 }
@@ -336,21 +458,17 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
     start_rust_processing(this, mediaDir.c_str(), callback_wrapper);
 
     // Initial population of UI from `theModel`.
-    ui->tmdbModeBtn->setText(q(appModel->tmdbMode()));
 
     // Initialize tree models
     auto* disksModel = new QStandardItemModel(this);
     auto* showsModel = new QStandardItemModel(this);
-    auto* filmsModel = new QStandardItemModel(this);
-    disksModel->setHorizontalHeaderLabels({ "Disks" });
-    showsModel->setHorizontalHeaderLabels({ "Shows" });
-    filmsModel->setHorizontalHeaderLabels({ "Films" });
+    disksModel->setHorizontalHeaderLabels({ "Unidentified" });
+    showsModel->setHorizontalHeaderLabels({ "Identified" });
     ui->disksTree->setModel(disksModel);
-    ui->showsTree->setModel(showsModel);
-    ui->filmsTree->setModel(filmsModel);
+    ui->identifiedTree->setModel(showsModel);
+    _resetIdentifiedRoots();
     ui->disksTree->setItemDelegate(new TreeItemDelegate(false, ui->disksTree));
-    ui->showsTree->setItemDelegate(new TreeItemDelegate(true, ui->showsTree));
-    ui->filmsTree->setItemDelegate(new TreeItemDelegate(true, ui->filmsTree));
+    ui->identifiedTree->setItemDelegate(new TreeItemDelegate(true, ui->identifiedTree));
 
     connect(ui->stitchBtn, &QPushButton::clicked, this, [this]() {
         perform_stitch();
@@ -389,8 +507,10 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
     connect(ui->cutAssignBtn, &QPushButton::clicked, this, [this]() {
         auto row = ui->cutSegmentsTable->currentRow();
         if (row < 0) return;
-        auto isTv = ui->tmdbModeBtn->text() == "TV";
-        auto to = isTv ? _getIdForSelectedItemInTree(ui->showsTree) : _getIdForSelectedItemInTree(ui->filmsTree);
+        auto selected = ui->identifiedTree->currentIndex();
+        if (!isLeaf(selected)) return;
+        auto isTv = isTvIndex(selected);
+        auto to = _getIdForSelectedItemInTree(ui->identifiedTree);
         if (to.empty()) return;
         assign_cut_segment((size_t)row, to.c_str(), isTv);
     });
@@ -473,15 +593,18 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
         }
     });
 
-    connect(ui->showsTree->selectionModel(), &QItemSelectionModel::selectionChanged, [this, handleTsSeek](const QItemSelection &selected, const QItemSelection &) {
+    // Selecting an identified item loads its file (if any) and metadata. Episodes and film
+    // videos need different lookups, so the kind comes from the root the row sits under.
+    connect(ui->identifiedTree->selectionModel(), &QItemSelectionModel::selectionChanged, [this, handleTsSeek](const QItemSelection &selected, const QItemSelection &) {
         if (!selected.indexes().isEmpty()) {
             auto index = selected.indexes().first();
             handleTsSeek(index);
             auto id = TreeRole::itemId(index).toStdString();
+            bool isTv = isTvIndex(index);
             _clearMetadataPanel();
             if (!id.empty()) {
-                fetch_tmdb_still(id.c_str(), true);
-                auto fileName = get_filename_for_tv_episode_id(id.c_str());
+                fetch_tmdb_still(id.c_str(), isTv);
+                auto fileName = isTv ? get_filename_for_tv_episode_id(id.c_str()) : get_filename_for_film_video_id(id.c_str());
                 if (fileName) {
                     _mSeekPending = true;
                     fetch_mkv_info(fileName);
@@ -490,7 +613,8 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
                 } else {
                     player->setPosition(_mRequestedPlayerPosition);
                 }
-                if (has_portable_for_tv_episode(id.c_str())) {
+                bool portable = isTv ? has_portable_for_tv_episode(id.c_str()) : has_portable_for_film_video(id.c_str());
+                if (portable) {
                     ui->metadataPortable->setText("Portable version: Yes");
                     ui->metadataPortable->setStyleSheet("color: green; font-weight: bold;");
                 } else {
@@ -506,38 +630,6 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
         }
     });
 
-    connect(ui->filmsTree->selectionModel(), &QItemSelectionModel::selectionChanged, [this, handleTsSeek](const QItemSelection &selected, const QItemSelection &) {
-        if (!selected.indexes().isEmpty()) {
-            auto index = selected.indexes().first();
-            handleTsSeek(index);
-            auto id = TreeRole::itemId(index).toStdString();
-            _clearMetadataPanel();
-            if (!id.empty()) {
-                fetch_tmdb_still(id.c_str(), false);
-                auto fileName = get_filename_for_film_video_id(id.c_str());
-                if (fileName) {
-                    _mSeekPending = true;
-                    fetch_mkv_info(fileName);
-                    _loadInPlayer(q(fileName));
-                    free_string(fileName);
-                } else {
-                    player->setPosition(_mRequestedPlayerPosition);
-                }
-                if (has_portable_for_film_video(id.c_str())) {
-                    ui->metadataPortable->setText("Portable version: Yes");
-                    ui->metadataPortable->setStyleSheet("color: green; font-weight: bold;");
-                } else {
-                    ui->metadataPortable->setText("Portable version: No");
-                    ui->metadataPortable->setStyleSheet("");
-                }
-            }
-        } else {
-            // See the disksTree handler above for why we don't reset
-            // _mRequestedPlayerPosition here.
-            _mSeekPending = true;
-            _clearMetadataPanel();
-        }
-    });
 }
 
 MainWindow::MainWindow(QWidget *parent)
@@ -560,7 +652,6 @@ MainWindow::MainWindow(QWidget *parent)
     ui->tracksGroup->hide();
     setMouseTrackingRecursive(this, true);
 
-    ui->filmsTree->hide();
     _findVlc();
 
     // Spinner timer
@@ -809,17 +900,8 @@ MainWindow::MainWindow(QWidget *parent)
         menu.exec(ui->disksTree->viewport()->mapToGlobal(pos));
     });
 
-    // Set context menu on shows
-    ui->showsTree->setContextMenuPolicy(Qt::CustomContextMenu);
-
-    connect(ui->showsTree, &QWidget::customContextMenuRequested, [&](const QPoint &pos) {
-        qDebug() << "showsTree customContextMenuRequested at" << pos;
-        auto index = ui->showsTree->indexAt(pos);
-        if (!index.isValid()) {
-            qDebug() << "index is not valid";
-            return;
-        }
-        ui->showsTree->setCurrentIndex(index);
+    // Context menu for shows and episodes
+    auto showMenu = [&](const QModelIndex &index, const QPoint &pos) {
 
         auto id = TreeRole::itemId(index).toStdString();
         qDebug() << "id from UserRole:" << q(id);
@@ -827,7 +909,7 @@ MainWindow::MainWindow(QWidget *parent)
         std::string showId;
         std::string episodeId;
 
-        if (index.parent().isValid()) {
+        if (isLeaf(index)) {
             episodeId = id;
             showId = index.parent().data(Qt::UserRole).toString().toStdString();
         } else {
@@ -962,11 +1044,11 @@ MainWindow::MainWindow(QWidget *parent)
         });
 
         connect(createPortableAction, &QAction::triggered, [this, index]() {
-            auto* model = dynamic_cast<QStandardItemModel *>(ui->showsTree->model());
-            QModelIndex showIndex = index.parent().isValid() ? index.parent() : index;
+            auto* model = dynamic_cast<QStandardItemModel *>(ui->identifiedTree->model());
+            QModelIndex showIndex = isLeaf(index) ? index.parent() : index;
             std::string uploadShowId = model->data(showIndex, Qt::UserRole).toString().toStdString();
             int rows = model->rowCount(showIndex);
-            if (index.parent().isValid()) {
+            if (isLeaf(index)) {
                 std::string epId = TreeRole::itemId(index).toStdString();
                 if (!epId.empty()) {
                     portable_encode(epId.c_str());
@@ -995,8 +1077,8 @@ MainWindow::MainWindow(QWidget *parent)
         });
 
         connect(reencodeShowAction, &QAction::triggered, [this, index]() {
-            auto* model = dynamic_cast<QStandardItemModel *>(ui->showsTree->model());
-            QModelIndex showIndex = index.parent().isValid() ? index.parent() : index;
+            auto* model = dynamic_cast<QStandardItemModel *>(ui->identifiedTree->model());
+            QModelIndex showIndex = isLeaf(index) ? index.parent() : index;
             std::string uploadShowId = model->data(showIndex, Qt::UserRole).toString().toStdString();
             int rows = model->rowCount(showIndex);
             auto command = _encodeCommand.toStdString();
@@ -1023,8 +1105,8 @@ MainWindow::MainWindow(QWidget *parent)
         });
 
         connect(confirmShowAction, &QAction::triggered, [this, index]() {
-            auto* model = dynamic_cast<QStandardItemModel *>(ui->showsTree->model());
-            QModelIndex showIndex = index.parent().isValid() ? index.parent() : index;
+            auto* model = dynamic_cast<QStandardItemModel *>(ui->identifiedTree->model());
+            QModelIndex showIndex = isLeaf(index) ? index.parent() : index;
             int rows = model->rowCount(showIndex);
             for (int i = 0; i < rows; ++i) {
                 QModelIndex epIndex = model->index(i, 0, showIndex);
@@ -1037,25 +1119,17 @@ MainWindow::MainWindow(QWidget *parent)
             }
         });
 
-        menu.exec(ui->showsTree->viewport()->mapToGlobal(pos));
-    });
+        menu.exec(ui->identifiedTree->viewport()->mapToGlobal(pos));
+    };
 
-    // Set context menu on films
-    ui->filmsTree->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(ui->filmsTree, &QWidget::customContextMenuRequested, [&](const QPoint &pos) {
-        qDebug() << "filmsTree customContextMenuRequested at" << pos;
-        auto index = ui->filmsTree->indexAt(pos);
-        if (!index.isValid()) {
-            qDebug() << "index is not valid";
-            return;
-        }
-        ui->filmsTree->setCurrentIndex(index);
+    // Context menu for films and their videos
+    auto filmMenu = [&](const QModelIndex &index, const QPoint &pos) {
 
         auto id = TreeRole::itemId(index).toStdString();
         qDebug() << "id from UserRole:" << q(id);
 
         std::string filmId;
-        if (index.parent().isValid()) {
+        if (isLeaf(index)) {
             filmId = index.parent().data(Qt::UserRole).toString().toStdString();
         } else {
             filmId = id;
@@ -1099,7 +1173,7 @@ MainWindow::MainWindow(QWidget *parent)
         QAction * confirmFilmAction = menu.addAction(q("Confirm Plays (Film)"));
 
         std::string filmVideoId;
-        if (index.parent().isValid()) {
+        if (isLeaf(index)) {
             filmVideoId = id;
         }
 
@@ -1170,11 +1244,11 @@ MainWindow::MainWindow(QWidget *parent)
         });
 
         connect(createPortableAction, &QAction::triggered, [this, index]() {
-            auto* model = dynamic_cast<QStandardItemModel *>(ui->filmsTree->model());
-            QModelIndex filmIndex = index.parent().isValid() ? index.parent() : index;
+            auto* model = dynamic_cast<QStandardItemModel *>(ui->identifiedTree->model());
+            QModelIndex filmIndex = isLeaf(index) ? index.parent() : index;
             std::string uploadFilmId = model->data(filmIndex, Qt::UserRole).toString().toStdString();
             int rows = model->rowCount(filmIndex);
-            if (index.parent().isValid()) {
+            if (isLeaf(index)) {
                 std::string videoId = TreeRole::itemId(index).toStdString();
                 if (!videoId.empty()) {
                     portable_encode(videoId.c_str());
@@ -1196,8 +1270,8 @@ MainWindow::MainWindow(QWidget *parent)
         });
 
         connect(confirmFilmAction, &QAction::triggered, [this, index]() {
-            auto* model = dynamic_cast<QStandardItemModel *>(ui->filmsTree->model());
-            QModelIndex filmIndex = index.parent().isValid() ? index.parent() : index;
+            auto* model = dynamic_cast<QStandardItemModel *>(ui->identifiedTree->model());
+            QModelIndex filmIndex = isLeaf(index) ? index.parent() : index;
             int rows = model->rowCount(filmIndex);
             for (int i = 0; i < rows; ++i) {
                 QModelIndex vIndex = model->index(i, 0, filmIndex);
@@ -1210,7 +1284,16 @@ MainWindow::MainWindow(QWidget *parent)
             }
         });
 
-        menu.exec(ui->filmsTree->viewport()->mapToGlobal(pos));
+        menu.exec(ui->identifiedTree->viewport()->mapToGlobal(pos));
+    };
+
+    ui->identifiedTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(ui->identifiedTree, &QWidget::customContextMenuRequested, [=, this](const QPoint &pos) {
+        auto index = ui->identifiedTree->indexAt(pos);
+        // The Films / TV Shows roots have no actions of their own.
+        if (!index.isValid() || isCategory(index)) return;
+        ui->identifiedTree->setCurrentIndex(index);
+        if (isTvIndex(index)) showMenu(index, pos); else filmMenu(index, pos);
     });
 
     // Button handlers
@@ -1223,8 +1306,6 @@ MainWindow::MainWindow(QWidget *parent)
     });
 
     connect(ui->tmdbFetchBtn, &QPushButton::clicked, [&]() {
-        bool isTv = ui->tmdbModeBtn->text() == "TV";
-
         QSettings settings;
         bool skipSeason0 = settings.value("tmdb/skipSeason0", false).toBool();
         bool skipSpecialFeatures = settings.value("tmdb/skipSpecialFeatures", false).toBool();
@@ -1235,10 +1316,8 @@ MainWindow::MainWindow(QWidget *parent)
         auto *idEdit = new QLineEdit(&dlg);
         auto *skipSeason0Check = new QCheckBox("Skip season 0", &dlg);
         skipSeason0Check->setChecked(skipSeason0);
-        skipSeason0Check->setVisible(isTv);
         auto *skipSpecialFeaturesCheck = new QCheckBox("Skip special features", &dlg);
         skipSpecialFeaturesCheck->setChecked(skipSpecialFeatures);
-        skipSpecialFeaturesCheck->setVisible(!isTv);
 
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
         connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
@@ -1264,35 +1343,19 @@ MainWindow::MainWindow(QWidget *parent)
         auto id = idStd.c_str();
         auto apiKey = apiKeyEdit.c_str();
 
-        if (isTv) {
-            lookup_tv(id, apiKey, skipSeason0);
-        } else {
-            lookup_film(id, apiKey, skipSpecialFeatures);
-        }
-    });
-
-    connect(ui->tmdbModeBtn, &QPushButton::clicked, [&]() {
-        appModel->toggleTmdbMode();
-        if (appModel->tmdbMode() == "TV") {
-            ui->filmsTree->hide();
-            ui->showsTree->show();
-        } else {
-            ui->filmsTree->show();
-            ui->showsTree->hide();
-        }
-        ui->tmdbModeBtn->setText(q(appModel->tmdbMode()));
+        // The ID could be a film or a show; the worker works out which (and asks if it's both).
+        lookup_tmdb(id, apiKey, skipSeason0, skipSpecialFeatures);
     });
 
     connect(ui->identifyBtn, &QPushButton::clicked, [&]() {
-        auto isTv = ui->tmdbModeBtn->text() == "TV";
+        // What the file is being identified as comes from the selected identified item.
+        auto selected = ui->identifiedTree->currentIndex();
+        if (!isLeaf(selected)) return;
 
-        auto to = isTv
-            ? _getIdForSelectedItemInTree(ui->showsTree)
-            : _getIdForSelectedItemInTree(ui->filmsTree);
-
+        auto to = _getIdForSelectedItemInTree(ui->identifiedTree);
         auto from = _getIdForSelectedItemInTree(ui->disksTree);
 
-        if (isTv)
+        if (isTvIndex(selected))
             map_tv_episode(from.c_str(), to.c_str());
         else
             map_film_video(from.c_str(), to.c_str());
@@ -1408,7 +1471,7 @@ void MainWindow::mouseMoveEvent(QMouseEvent *event)
         appModel->setInitialDragData(
             pos.x(),
             ui->disksTree->width(),
-            ui->showsTree->width()
+            ui->identifiedTree->width()
         );
     } else {
         appModel->setDragCurrentX(pos.x());
@@ -1418,9 +1481,8 @@ void MainWindow::mouseMoveEvent(QMouseEvent *event)
     if (offset != 0) {
         auto treesMask = appModel->getTreesMask();
         if (treesMask & 1) {
-            qDebug() << "Setting showsTree to" << appModel->getCurrentShowsTreeWidth();
-            ui->showsTree->setMaximumWidth(appModel->getCurrentShowsTreeWidth());
-            ui->filmsTree->setMaximumWidth(appModel->getCurrentShowsTreeWidth());
+            qDebug() << "Setting identifiedTree to" << appModel->getCurrentShowsTreeWidth();
+            ui->identifiedTree->setMaximumWidth(appModel->getCurrentShowsTreeWidth());
         }
         if (treesMask & 2) {
             qDebug() << "Setting disksTree to" << appModel->getCurrentDisksTreeWidth();
@@ -2087,6 +2149,56 @@ void MainWindow::processMessage(std::string message) {
     } catch (...) {}
 
     try {
+        if (m.contains("FileInventory")) {
+            _showFileInventory(m["FileInventory"]["entries"]);
+        }
+    } catch (...) {}
+
+    try {
+        if (m.contains("InventoryFileDeleted") && _inventoryTable) {
+            auto id = q(m["InventoryFileDeleted"]["id"].get<std::string>());
+            for (int r = 0; r < _inventoryTable->rowCount(); ++r) {
+                if (_inventoryTable->item(r, 2)->data(Qt::UserRole).toString() == id) {
+                    _inventoryTable->removeRow(r);
+                    break;
+                }
+            }
+            _updateInventorySummary();
+        }
+    } catch (...) {}
+
+    try {
+        if (m.contains("ChooseTmdbMatch")) {
+            auto &c = m["ChooseTmdbMatch"];
+            auto describe = [](const json &p) {
+                QString name = q(p["name"].get<std::string>());
+                QString year = q(p["year"].get<std::string>());
+                QString overview = q(p["overview"].get<std::string>());
+                if (overview.length() > 220) overview = overview.left(220).trimmed() + "...";
+                return QString("%1%2\n%3").arg(name, year.isEmpty() ? "" : " (" + year + ")", overview);
+            };
+            auto id = c["tmdb_id"].get<std::string>();
+
+            QMessageBox box(this);
+            box.setIcon(QMessageBox::Question);
+            box.setWindowTitle("Which one?");
+            box.setText(QString("TMDB ID %1 is both a film and a TV show. Which did you mean?").arg(q(id)));
+            box.setInformativeText(QString("Film: %1\n\nTV show: %2").arg(describe(c["film"]), describe(c["tv"])));
+            auto *filmBtn = box.addButton("Film", QMessageBox::AcceptRole);
+            auto *tvBtn = box.addButton("TV Show", QMessageBox::AcceptRole);
+            box.addButton("Neither", QMessageBox::RejectRole);
+            box.exec();
+
+            auto apiKey = _tmdbApiKey.toStdString();
+            if (box.clickedButton() == filmBtn) {
+                lookup_film(id.c_str(), apiKey.c_str(), c["skip_special_features"].get<bool>());
+            } else if (box.clickedButton() == tvBtn) {
+                lookup_tv(id.c_str(), apiKey.c_str(), c["skip_season_0"].get<bool>());
+            }
+        }
+    } catch (...) {}
+
+    try {
         if (m.contains("UnformattedTitles")) {
             int count = m["UnformattedTitles"]["count"].get<int>();
             QSettings settings;
@@ -2186,21 +2298,17 @@ void MainWindow::processMessage(std::string message) {
             auto treeName = m["MatchResults"]["tree"].get<std::string>();
             auto results = m["MatchResults"]["results"];
 
-            auto tree = ui->showsTree;
-            if (treeName == "Films") {
-                tree = ui->filmsTree;
-            }
-
+            auto tree = ui->identifiedTree;
             auto* model = dynamic_cast<QStandardItemModel *>(tree->model());
-            for (int i = 0; i < model->rowCount(); ++i) {
-                auto parentItem = model->item(i);
+            auto* root = model->item(treeName == "Films" ? 0 : 1);
+            auto rootIndex = model->indexFromItem(root);
+            for (int i = 0; i < root->rowCount(); ++i) {
+                auto parentItem = root->child(i);
                 bool parentVisible = false;
                 for (int j = 0; j < parentItem->rowCount(); ++j) {
                     auto childItem = parentItem->child(j);
                     if (!childItem->data(TreeRole::Primary).toString().isEmpty()) continue; // hidden edition
                     std::string id = childItem->data(Qt::UserRole).toString().toStdString();
-                    std::string originalText = childItem->data(Qt::UserRole + 2).toString().toStdString();
-                    if (originalText.empty()) originalText = childItem->data(Qt::DisplayRole).toString().toStdString();
 
                     if (results.contains(id)) {
                         auto result = results[id];
@@ -2216,7 +2324,7 @@ void MainWindow::processMessage(std::string message) {
                         tree->setRowHidden(j, model->indexFromItem(parentItem), true);
                     }
                 }
-                tree->setRowHidden(i, QModelIndex(), !parentVisible);
+                tree->setRowHidden(i, rootIndex, !parentVisible);
             }
         }
     } catch (...) {}

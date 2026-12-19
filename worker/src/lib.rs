@@ -91,12 +91,15 @@ pub extern "C" fn start_rust_processing(ptrd: usize, media_dir: *const c_char, c
             push!(cb, ptrd, &UiEvent::CommandStarted(message.clone()));
 
             // Process `message`
-            let events = match message.clone() {
+            // A panic in one request shouldn't take the worker down with it.
+            let events = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match message.clone() {
                 PerformInitialLoad => requests::read_local_media(&MEDIA),
                 FileInventory => requests::file_inventory(&MEDIA),
+                DeleteInventoryFile(id) => requests::delete_inventory_file(&MEDIA, id),
                 DetectFormats => requests::detect_formats(&MEDIA),
                 MapMedia(from, to) => requests::map_media(&MEDIA, from, to),
                 LookupFilm(tmdb_id, tmdb_api_key, skip_special_features) => requests::lookup_film(&MEDIA, tmdb_id, tmdb_api_key, skip_special_features),
+                LookupTmdb(tmdb_id, tmdb_api_key, skip_season_0, skip_special_features) => requests::lookup_tmdb(&MEDIA, tmdb_id, tmdb_api_key, skip_season_0, skip_special_features),
                 LookupTv(tmdb_id, tmdb_api_key, skip_season_0) => requests::lookup_tv(&MEDIA, tmdb_id, tmdb_api_key, skip_season_0),
                 ConfirmPlay(id) => requests::confirm_play(&MEDIA, id),
                 DeleteTvShow(id) => requests::delete_tv_show(&MEDIA, id),
@@ -124,7 +127,13 @@ pub extern "C" fn start_rust_processing(ptrd: usize, media_dir: *const c_char, c
                 UnassignCutSegment(index) => requests::unassign_cut_segment(&MEDIA, index),
                 CancelCut => requests::cancel_cut(&MEDIA),
                 _ => vec![],
-            };
+            })).unwrap_or_else(|panic| {
+                let detail = panic.downcast_ref::<String>().cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                println!("[rust] request panicked: {}", detail);
+                vec![UiEvent::ShowError { message: format!("That request failed unexpectedly: {}", detail) }]
+            });
 
             // It'd be nice to send batches of up to ~20 messages in a JSON array.
             for event in events {
@@ -230,6 +239,14 @@ pub extern "C" fn detect_formats() {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn delete_inventory_file(id: *const c_char) {
+    println!("[rust] delete_inventory_file called");
+
+    let id = FileBackedTitleId(cstr(id));
+    SENDER.get().map(|s| s.lock().unwrap().send(DeleteInventoryFile(id)));
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn file_inventory() {
     println!("[rust] file_inventory called");
 
@@ -270,6 +287,17 @@ pub extern "C" fn lookup_film(tmdb_id: *const c_char, tmdb_api_key: *const c_cha
     };
 
     SENDER.get().map(|s| s.lock().unwrap().send(LookupFilm(tmdb_id, tmdb_api_key, skip_special_features)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lookup_tmdb(tmdb_id: *const c_char, tmdb_api_key: *const c_char, skip_season_0: bool, skip_special_features: bool) {
+    println!("[rust] lookup_tmdb called");
+
+    let tmdb_id = cstr(tmdb_id);
+    let tmdb_api_key = cstr(tmdb_api_key);
+    let tmdb_api_key = if tmdb_api_key.is_empty() { None } else { Some(tmdb_api_key) };
+
+    SENDER.get().map(|s| s.lock().unwrap().send(LookupTmdb(tmdb_id, tmdb_api_key, skip_season_0, skip_special_features)));
 }
 
 #[unsafe(no_mangle)]

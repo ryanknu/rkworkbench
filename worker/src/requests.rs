@@ -1,6 +1,6 @@
 use crate::media::{format_episode_range, MappableMediaId, FileBackedTitleId, Film, FilmId, FilmVideoId, MediaId, TvShow, TvShowEpisode, TvShowId, TvEpisodeId};
 use crate::tmdb::{TmdbItem, TmdbTvShow, TmdbTvShowSeason};
-use crate::ui::{build_films_tree_by_disk_usage, build_files_tree, build_films_tree, build_tv_shows_tree, build_tv_shows_tree_by_disk_usage, get_add_tree_item_for_film, get_add_tree_item_for_tv_show, get_garbage_size, get_tmdb_key_event, get_tree_change_action_for_mappable, get_tree_change_action_for_mapping_file, MatchResult, Tree, TreeItem, TreeItemChange::Update, ItemStatus, RowLabel, UiEvent, MediaMetadata, MkvTrack, CutSegmentInfo};
+use crate::ui::{build_files_tree, build_films_tree, build_tv_shows_tree, get_add_tree_item_for_film, get_add_tree_item_for_tv_show, get_garbage_size, get_tmdb_key_event, get_tree_change_action_for_mappable, get_tree_change_action_for_mapping_file, MatchResult, Tree, TreeItem, TreeItemChange::Update, ItemStatus, RowLabel, UiEvent, MediaMetadata, MkvTrack, CutSegmentInfo, InventoryEntry};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 use std::collections::HashSet;
@@ -19,6 +19,8 @@ type MediaState = OnceLock<Mutex<crate::media::MediaState>>;
 pub enum IncomingRequest {
     LookupFilm(String, Option<String>, bool),
     LookupTv(String, Option<String>, bool),
+    /// ID, API key, skip season 0, skip special features. Works out whether the ID is a film or a show.
+    LookupTmdb(String, Option<String>, bool, bool),
     MapMedia(FileBackedTitleId, MappableMediaId),
     PerformInitialLoad,
     DetectFormats,
@@ -50,6 +52,7 @@ pub enum IncomingRequest {
     ClearStitch,
     PerformStitch,
     FileInventory,
+    DeleteInventoryFile(FileBackedTitleId),
     StartCut(FileBackedTitleId),
     AddCutPoint(u64),
     RemoveCutPoint(usize),
@@ -71,10 +74,9 @@ macro_rules! unlock_media {
             },
         }) {
             Ok(m) => m,
-            Err(e) => {
-                println!("Error locking media state: {:?}", e);
-                return vec![];
-            }
+            // A request that panicked while holding the lock poisons it. The worker survives
+            // those now, so carry on with the state as it was left rather than dying for good.
+            Err(e) => e.into_inner(),
         }
     };
 }
@@ -149,16 +151,25 @@ fn reload_local_media(media: &crate::media::MediaState) -> Vec<UiEvent> {
     // nothing stops a series file being deleted and leaving behind its season file. This would
     // simply pass over those.
     let mut unprocessable = Vec::new();
+    // One bad cache file (say, an incomplete TMDB entry) must not stop the rest loading.
+    let safely_add = |entry: TmdbItem| -> Option<TmdbItem> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| add_to_library(media, entry)))
+            .unwrap_or_else(|_| {
+                println!("Skipping a TMDB cache entry that couldn't be loaded (see panic above).");
+                None
+            })
+    };
+
     for entry in media.tmdb().iterate_cache() {
         println!("Processing cache entry (1/2): {:?}", entry);
-        if let Some(entry) = add_to_library(media, entry) {
+        if let Some(entry) = safely_add(entry) {
             unprocessable.push(entry);
         }
     }
 
     for entry in unprocessable {
         println!("Processing cache entry (2/2): {:?}", entry);
-        if let Some(entry) = add_to_library(media, entry) {
+        if let Some(entry) = safely_add(entry) {
             println!("Failed to add item to media library: {:?}", entry);
         }
     }
@@ -293,17 +304,56 @@ pub fn read_local_media(media: &MediaState) -> Vec<UiEvent> {
     reload_local_media(&media)
 }
 
-/// Rebuilds the Shows/Films trees sorted by total on-disk footprint (encoded output
-/// plus any surviving `originals/` backup) descending, labelled with that total
-/// instead of the encoded-only size shown by the normal view.
+/// Lists every file under the media directory, garbage-collectable ones first and then by
+/// size, largest first. The point is to surface the redundant copies (originals, leftovers,
+/// duplicate editions) that the trees don't show.
 pub fn file_inventory(media: &MediaState) -> Vec<UiEvent> {
     let media = unlock_media!(media);
+    let confirmed = media.confirmed_plays.borrow();
 
-    let mut events = vec![UiEvent::ClearTrees];
-    events.extend(build_files_tree(&media));
-    events.extend(build_films_tree_by_disk_usage(&media));
-    events.extend(build_tv_shows_tree_by_disk_usage(&media));
+    let mut entries: Vec<InventoryEntry> = media.file_backed_titles().iter().map(|t| InventoryEntry {
+        id: t.id.0.clone(),
+        path: t.path.strip_prefix(&media.media_dir).unwrap_or(&t.path).to_string_lossy().to_string(),
+        size: t.size(),
+        collectable: t.marked_for_deletion(&confirmed, &media.media_dir),
+    }).collect();
+    entries.sort_by(|a, b| b.collectable.cmp(&a.collectable).then(b.size.cmp(&a.size)).then(a.path.cmp(&b.path)));
+
+    vec![UiEvent::FileInventory { entries }]
+}
+
+/// Permanently deletes one file picked from the inventory, e.g. a title that has come
+/// apart from its metadata, and fixes up whatever pointed at it.
+pub fn delete_inventory_file(media: &MediaState, id: FileBackedTitleId) -> Vec<UiEvent> {
+    let media = unlock_media!(media);
+
+    let Some(path) = media.file_backed_titles().iter().find(|t| t.id == id).map(|t| t.path.clone()) else {
+        return vec![];
+    };
+    if !path.starts_with(&media.media_dir) {
+        return vec![UiEvent::ShowError { message: format!("Refusing to delete {}: it is outside the media directory.", path.to_string_lossy()) }];
+    }
+
+    let mappables = media.get_mappables_for_title(&id);
+
+    println!("[rust] Deleting from inventory: {:?}", path);
+    if path.exists() {
+        if let Err(e) = fs::remove_file(&path) {
+            return vec![UiEvent::ShowError { message: format!("Couldn't delete {}: {}", path.to_string_lossy(), e) }];
+        }
+    }
+
+    if media.confirmed_plays.borrow_mut().remove(&path) {
+        media.save_confirmed_plays();
+    }
+    media.file_backed_titles.borrow_mut().retain(|t| t.id != id);
+
+    let mut events = vec![UiEvent::RemoveTreeItemById { tree: Tree::Files, id: id.0.clone() }];
+    for mappable in mappables {
+        events.extend(get_tree_change_action_for_mappable(&media, mappable));
+    }
     events.push(get_garbage_size(&media));
+    events.push(UiEvent::InventoryFileDeleted { id: id.0 });
     events
 }
 
@@ -417,6 +467,30 @@ pub fn lookup_film(media: &MediaState, tmdb_id: String, tmdb_api_key: Option<Str
     results
 }
 
+/// Looks the ID up as both a film and a show. If only one exists it's imported; if both do,
+/// the UI is asked which was meant.
+pub fn lookup_tmdb(media: &MediaState, tmdb_id: String, tmdb_api_key: Option<String>, skip_season_0: bool, skip_special_features: bool) -> Vec<UiEvent> {
+    let (film, tv) = {
+        let media = unlock_media!(media);
+
+        if tmdb_api_key.is_none() && !media.has_confirmed_tmdb_api_key() {
+            println!("No API key found, aborting TMDB lookup");
+            return vec![];
+        }
+        let api_key = tmdb_api_key.as_deref().unwrap_or_else(|| media.get_tmdb_api_key());
+        (media.tmdb().peek(api_key, "movie", &tmdb_id), media.tmdb().peek(api_key, "tv", &tmdb_id))
+    };
+
+    match (film, tv) {
+        (Some(_), None) => lookup_film(media, tmdb_id, tmdb_api_key, skip_special_features),
+        (None, Some(_)) => lookup_tv(media, tmdb_id, tmdb_api_key, skip_season_0),
+        (Some(film), Some(tv)) => vec![UiEvent::ChooseTmdbMatch { tmdb_id, film, tv, skip_season_0, skip_special_features }],
+        (None, None) => vec![UiEvent::ShowError {
+            message: format!("TMDB has no film or TV show with ID {}. Check the ID, your API key and your connection.", tmdb_id),
+        }],
+    }
+}
+
 pub fn lookup_tv(media: &MediaState, tmdb_id: String, tmdb_api_key: Option<String>, skip_season_0: bool) -> Vec<UiEvent> {
     let media = unlock_media!(media);
 
@@ -459,6 +533,12 @@ pub fn lookup_tv(media: &MediaState, tmdb_id: String, tmdb_api_key: Option<Strin
             ));
         }
         media.push_tv_show_episodes(episodes);
+    }
+
+    if results.is_empty() {
+        return vec![UiEvent::ShowError {
+            message: format!("TMDB lists no episodes for \"{}\" (ID {}), so there is nothing to add.", show.name, tmdb_id),
+        }];
     }
 
     results
@@ -654,9 +734,8 @@ pub fn confirm_play(media: &MediaState, id: MappableMediaId) -> Vec<UiEvent> {
         // Update Files tree for any titles that are now marked for deletion (confirmed or its original)
         let titles = media.file_backed_titles.borrow();
         let confirmed = media.confirmed_plays.borrow();
-        let rsynced = media.rsynced_paths.borrow();
         for title in titles.iter() {
-            if !title.is_mapped() && title.marked_for_deletion(&confirmed, &rsynced, &media.media_dir) {
+            if !title.is_mapped() && title.marked_for_deletion(&confirmed, &media.media_dir) {
                 events.push(UiEvent::ChangeTreeItem {
                     tree: Tree::Files,
                     id: title.id.0.clone(),
@@ -683,13 +762,12 @@ pub fn confirm_play(media: &MediaState, id: MappableMediaId) -> Vec<UiEvent> {
 fn files_not_yet_safe_to_delete(
     media: &crate::media::MediaState,
     confirmed_plays: &HashSet<PathBuf>,
-    rsynced_paths: &HashSet<PathBuf>,
     ids: &[MappableMediaId],
 ) -> Vec<String> {
     ids.iter()
         .filter_map(|id| media.get_title_id_for_mappable(id))
         .filter_map(|tid| media.file_backed_titles.borrow().iter().find(|t| t.id == tid).cloned())
-        .filter(|t| !t.marked_for_deletion(confirmed_plays, rsynced_paths, &media.media_dir))
+        .filter(|t| !t.marked_for_deletion(confirmed_plays, &media.media_dir))
         .map(|t| t.name().to_string())
         .collect()
 }
@@ -763,9 +841,8 @@ pub fn delete_tv_season(media: &MediaState, id: String, season: usize) -> Vec<Ui
 
     {
         let confirmed = media.confirmed_plays.borrow();
-        let rsynced = media.rsynced_paths.borrow();
         let ids: Vec<MappableMediaId> = episodes_to_remove.iter().cloned().map(MappableMediaId::TvEpisode).collect();
-        let blocking = files_not_yet_safe_to_delete(&media, &confirmed, &rsynced, &ids);
+        let blocking = files_not_yet_safe_to_delete(&media, &confirmed, &ids);
         if !blocking.is_empty() {
             return vec![metadata_removal_blocked_error("season", blocking)];
         }
@@ -933,7 +1010,6 @@ pub fn unidentify_tv_episode(media: &MediaState, id: TvEpisodeId) -> Vec<UiEvent
 
         if let Some(title) = media.file_backed_titles.borrow().iter().find(|t| t.id == title_id) {
              let confirmed = media.confirmed_plays.borrow();
-             let rsynced = media.rsynced_paths.borrow();
              events.push(UiEvent::AddTreeItem {
                 tree: Tree::Files,
                 item: TreeItem {
@@ -941,8 +1017,7 @@ pub fn unidentify_tv_episode(media: &MediaState, id: TvEpisodeId) -> Vec<UiEvent
                     parent_id: None,
                     parent_text: title.collection.clone(),
                     label: RowLabel::plain(title.file_name.clone()),
-                    size: None,
-                    status: if title.marked_for_deletion(&confirmed, &rsynced, &media.media_dir) { ItemStatus::Condemned } else { ItemStatus::Idle },
+                    status: if title.marked_for_deletion(&confirmed, &media.media_dir) { ItemStatus::Condemned } else { ItemStatus::Idle },
                 },
                 after: None,
             });
@@ -1566,7 +1641,6 @@ pub fn unidentify_film_video(media: &MediaState, id: FilmVideoId) -> Vec<UiEvent
 
         if let Some(title) = media.file_backed_titles.borrow().iter().find(|t| t.id == title_id) {
              let confirmed = media.confirmed_plays.borrow();
-             let rsynced = media.rsynced_paths.borrow();
              events.push(UiEvent::AddTreeItem {
                 tree: Tree::Files,
                 item: TreeItem {
@@ -1574,8 +1648,7 @@ pub fn unidentify_film_video(media: &MediaState, id: FilmVideoId) -> Vec<UiEvent
                     parent_id: None,
                     parent_text: title.collection.clone(),
                     label: RowLabel::plain(title.file_name.clone()),
-                    size: None,
-                    status: if title.marked_for_deletion(&confirmed, &rsynced, &media.media_dir) { ItemStatus::Condemned } else { ItemStatus::Idle },
+                    status: if title.marked_for_deletion(&confirmed, &media.media_dir) { ItemStatus::Condemned } else { ItemStatus::Idle },
                 },
                 after: None,
             });
@@ -2313,9 +2386,8 @@ pub fn delete_film(media: &MediaState, id: String) -> Vec<UiEvent> {
 
     {
         let confirmed = media.confirmed_plays.borrow();
-        let rsynced = media.rsynced_paths.borrow();
         let ids: Vec<MappableMediaId> = videos_to_remove.iter().cloned().map(MappableMediaId::FilmVideo).collect();
-        let blocking = files_not_yet_safe_to_delete(&media, &confirmed, &rsynced, &ids);
+        let blocking = files_not_yet_safe_to_delete(&media, &confirmed, &ids);
         if !blocking.is_empty() {
             return vec![metadata_removal_blocked_error("film", blocking)];
         }
@@ -2354,8 +2426,7 @@ pub fn delete_film_video(media: &MediaState, id: String) -> Vec<UiEvent> {
 
     {
         let confirmed = media.confirmed_plays.borrow();
-        let rsynced = media.rsynced_paths.borrow();
-        let blocking = files_not_yet_safe_to_delete(&media, &confirmed, &rsynced, &[MappableMediaId::FilmVideo(video_id.clone())]);
+        let blocking = files_not_yet_safe_to_delete(&media, &confirmed, &[MappableMediaId::FilmVideo(video_id.clone())]);
         if !blocking.is_empty() {
             return vec![metadata_removal_blocked_error("video", blocking)];
         }
@@ -2393,10 +2464,9 @@ pub fn collect_garbage(media: &MediaState) -> Vec<UiEvent> {
 
     let to_delete = {
         let confirmed = media.confirmed_plays.borrow();
-        let rsynced = media.rsynced_paths.borrow();
         let titles = media.file_backed_titles.borrow();
         titles.iter()
-            .filter(|t| t.marked_for_deletion(&confirmed, &rsynced, &media.media_dir))
+            .filter(|t| t.marked_for_deletion(&confirmed, &media.media_dir))
             .map(|t| (t.id.clone(), t.path.clone()))
             .collect::<Vec<_>>()
     };

@@ -9,13 +9,13 @@ namespace TreeRole {
         Status = Qt::UserRole + 10, // QString: Idle, OnDisk, Confirmed, Garbage, Condemned
         Title,                      // QString: one-line title. Absent on parent rows.
         Tag,                        // QString: "E02" for episodes, kind for film extras
-        Size,                       // QString: "1.2G", empty when not on disk
         Format,                     // QString: the format this row's own file is, e.g. "Blu-ray"
         ShowFormats,                // bool: draw the DVD / BD / 4K badge strip
         Note,                       // QString: transient annotation, e.g. match results
         Group,                      // QString: rows with the same group under a parent are editions of one thing
         Primary,                    // QString: on a hidden edition row, the ID of the row that stands for the group
         Editions,                   // QVariantList of {format, id, status} maps, on the visible (primary) row
+        Category,                   // QString: "Films" / "TvShows" on the two root rows of the identified tree
         ActiveId,                   // QString: edition the user picked by clicking a badge; empty = automatic
     };
 

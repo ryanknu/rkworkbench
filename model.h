@@ -2,16 +2,9 @@
 #include <string>
 #include <filesystem>
 
-enum TmdbMode {
-    TV,
-    FILM,
-};
-
 class AppModel {
 public:
     AppModel(std::string outDir);
-    std::string tmdbMode() const;
-    void toggleTmdbMode();
     std::string workingDirPath() const;
 
     // Splitter for tree widths
@@ -25,9 +18,6 @@ public:
     int getTreesMask();
 
 private:
-    // Media data
-    TmdbMode _mTmdbMode;
-
     // Configurations
     std::filesystem::path _mHomeDirPath;
     std::filesystem::path _mConfigDirPath;

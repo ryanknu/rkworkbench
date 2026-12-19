@@ -7,6 +7,10 @@
 #include <QStandardItemModel>
 #include <QPushButton>
 #include <QTreeView>
+#include <QPointer>
+#include <QDialog>
+#include <QTableWidget>
+#include <QLabel>
 #include <QAction>
 #include <QMediaPlayer>
 #include <QTimer>
@@ -43,6 +47,12 @@ public:
 	void _selectTreeItem(std::string tree, std::string id);
 	void _changeGarbageSize(std::uint64_t size);
 	void _clearTrees();
+	void _resetIdentifiedRoots();
+	void _showFileInventory(const nlohmann::json &entries);
+	void _updateInventorySummary();
+	QPointer<QDialog> _inventoryDialog;
+	QTableWidget *_inventoryTable = nullptr;
+	QLabel *_inventorySummary = nullptr;
 
 	// Used by SettingsDialog to read current state and push through changes.
 	std::string workingDirPath() const;
@@ -147,8 +157,10 @@ extern "C" {
 	// Commands that the worker thread can work.
 	void initial_load();
 	void file_inventory();
+	void delete_inventory_file(const char* id);
 	void lookup_film(const char* id, const char* api_key, bool skip_special_features);
 	void lookup_tv(const char* id, const char* api_key, bool skip_season_0);
+	void lookup_tmdb(const char* id, const char* api_key, bool skip_season_0, bool skip_special_features);
 	void rsync_show(const char* show_id, const char* tv_location, const char* movie_location);
 	void rsync_from_nas(const char* show_id, const char* tv_location, const char* movie_location);
 	void portable_encode(const char* id);
