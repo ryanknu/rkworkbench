@@ -94,6 +94,7 @@ pub extern "C" fn start_rust_processing(ptrd: usize, media_dir: *const c_char, c
             let events = match message.clone() {
                 PerformInitialLoad => requests::read_local_media(&MEDIA),
                 FileInventory => requests::file_inventory(&MEDIA),
+                DetectFormats => requests::detect_formats(&MEDIA),
                 MapMedia(from, to) => requests::map_media(&MEDIA, from, to),
                 LookupFilm(tmdb_id, tmdb_api_key, skip_special_features) => requests::lookup_film(&MEDIA, tmdb_id, tmdb_api_key, skip_special_features),
                 LookupTv(tmdb_id, tmdb_api_key, skip_season_0) => requests::lookup_tv(&MEDIA, tmdb_id, tmdb_api_key, skip_season_0),
@@ -105,6 +106,7 @@ pub extern "C" fn start_rust_processing(ptrd: usize, media_dir: *const c_char, c
                 DeleteTitle(id) => requests::delete_title(&MEDIA, id),
                 UndeleteTitle(id) => requests::undelete_title(&MEDIA, id),
                 Unidentify(id) => requests::unidentify_tv_episode(&MEDIA, id),
+                CombineWithNext(id) => requests::combine_with_next(&MEDIA, id),
                 UnidentifyFilm(id) => requests::unidentify_film_video(&MEDIA, id),
                 CollectGarbage => requests::collect_garbage(&MEDIA),
                 RestoreOriginal(id) => requests::restore_original(&MEDIA, id),
@@ -218,6 +220,13 @@ pub extern "C" fn initial_load() {
     println!("[rust] initial_load called");
 
     SENDER.get().map(|s| s.lock().unwrap().send(PerformInitialLoad));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn detect_formats() {
+    println!("[rust] detect_formats called");
+
+    SENDER.get().map(|s| s.lock().unwrap().send(DetectFormats));
 }
 
 #[unsafe(no_mangle)]
@@ -382,6 +391,29 @@ pub extern "C" fn unidentify_tv_episode(id: *const c_char) {
     let id = TvEpisodeId(cstr(id));
 
     SENDER.get().map(|s| s.lock().unwrap().send(Unidentify(id)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn combine_tv_episode_with_next(id: *const c_char) {
+    println!("[rust] combine_tv_episode_with_next called");
+
+    let id = TvEpisodeId(cstr(id));
+
+    SENDER.get().map(|s| s.lock().unwrap().send(CombineWithNext(id)));
+}
+
+/// Returns the series key (e.g. `S01E03`) of the episode that "Combine with Next" would
+/// absorb into this episode's file, or null if it can't be combined (no file, last
+/// episode of the season, or the next episode has its own file).
+#[unsafe(no_mangle)]
+pub extern "C" fn get_combine_next_series_key(id: *const c_char) -> *mut c_char {
+    let id = TvEpisodeId(cstr(id));
+    let media = MEDIA.get().unwrap().lock().unwrap();
+
+    match media.get_combine_target(&id) {
+        Ok(target) => CString::new(target.next_series_key).expect("CString::new failed").into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]

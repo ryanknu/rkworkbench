@@ -1,6 +1,6 @@
-use crate::media::{MappableMediaId, FileBackedTitleId, Film, FilmId, FilmVideoId, MediaId, TvShow, TvShowEpisode, TvShowId, TvEpisodeId};
+use crate::media::{format_episode_range, MappableMediaId, FileBackedTitleId, Film, FilmId, FilmVideoId, MediaId, TvShow, TvShowEpisode, TvShowId, TvEpisodeId};
 use crate::tmdb::{TmdbItem, TmdbTvShow, TmdbTvShowSeason};
-use crate::ui::{build_films_tree_by_disk_usage, build_files_tree, build_films_tree, build_tv_shows_tree, build_tv_shows_tree_by_disk_usage, get_add_tree_item_for_film, get_add_tree_item_for_tv_show, get_garbage_size, get_tmdb_key_event, get_tree_change_action_for_mappable, get_tree_change_action_for_mapping_file, MatchResult, Tree, TreeItem, TreeItemChange::ChangeColor, UiEvent, MediaMetadata, MkvTrack, CutSegmentInfo};
+use crate::ui::{build_films_tree_by_disk_usage, build_files_tree, build_films_tree, build_tv_shows_tree, build_tv_shows_tree_by_disk_usage, get_add_tree_item_for_film, get_add_tree_item_for_tv_show, get_garbage_size, get_tmdb_key_event, get_tree_change_action_for_mappable, get_tree_change_action_for_mapping_file, MatchResult, Tree, TreeItem, TreeItemChange::Update, ItemStatus, RowLabel, UiEvent, MediaMetadata, MkvTrack, CutSegmentInfo};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 use std::collections::HashSet;
@@ -21,6 +21,7 @@ pub enum IncomingRequest {
     LookupTv(String, Option<String>, bool),
     MapMedia(FileBackedTitleId, MappableMediaId),
     PerformInitialLoad,
+    DetectFormats,
     RsyncRequest(String, String, String),
     RsyncFromNasRequest(String, String, String),
     PortableEncodeRequest(String),
@@ -32,6 +33,7 @@ pub enum IncomingRequest {
     DeleteTitle(FileBackedTitleId),
     UndeleteTitle(FileBackedTitleId),
     Unidentify(TvEpisodeId),
+    CombineWithNext(TvEpisodeId),
     UnidentifyFilm(FilmVideoId),
     ReencodeRequest(TvEpisodeId, String, bool, String),
     ReencodeFilmRequest(FilmVideoId, String, bool, String),
@@ -110,7 +112,7 @@ fn add_to_library(media: &crate::media::MediaState, item: TmdbItem) -> Option<Tm
                 let episodes = season.episodes.into_iter().map(|v| {
                     let builder = TvShowEpisodeBuilder::from(v);
                     builder.build_with_show(&show)
-                }).collect();
+                }).flat_map(|e| e.with_editions()).collect();
                 media.push_tv_show_episodes(episodes);
                 None
             } else {
@@ -173,6 +175,112 @@ fn reload_local_media(media: &crate::media::MediaState) -> Vec<UiEvent> {
         events.push(get_tmdb_key_event());
     }
 
+    let unformatted = media.unformatted_titles().len();
+    if unformatted > 0 {
+        events.push(UiEvent::UnformattedTitles { count: unformatted });
+    }
+
+    events
+}
+
+/// Width and height of a file's first video stream, via ffprobe.
+fn probe_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    let output = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (w, h) = text.lines().next()?.trim().split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// Labels identified files that have no edition by their resolution (DVD / Blu-ray / 4K),
+/// renaming each to `<stem> - <edition>.mkv` along with its original backup and portable copy.
+pub fn detect_formats(media: &MediaState) -> Vec<UiEvent> {
+    // Probing is slow, so don't hold the media lock while doing it.
+    let candidates = {
+        let media = unlock_media!(media);
+        media.unformatted_titles()
+    };
+
+    let probed: Vec<_> = candidates.into_iter().map(|c| {
+        let edition = probe_dimensions(&c.path).map(|(w, h)| crate::media::edition_for_resolution(w, h));
+        (c, edition)
+    }).collect();
+
+    let media = unlock_media!(media);
+    let output_dir = media.media_dir.join("output");
+    let originals_dir = media.media_dir.join("originals");
+    let (mut renamed, mut skipped) = (0, 0);
+    let mut events = Vec::new();
+
+    for (candidate, edition) in probed {
+        let Some(edition) = edition else { skipped += 1; continue };
+        let old_path = candidate.path.clone();
+        let (Some(stem), Some(folder)) = (
+            old_path.file_stem().map(|s| s.to_string_lossy().to_string()),
+            old_path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()),
+        ) else { skipped += 1; continue };
+
+        let new_stem = format!("{} - {}", stem, edition);
+        let new_path = old_path.with_file_name(format!("{}.mkv", new_stem));
+        if new_path.exists() {
+            println!("Not renaming {:?}: {:?} already exists", old_path, new_path);
+            skipped += 1;
+            continue;
+        }
+        if let Err(e) = fs::rename(&old_path, &new_path) {
+            println!("Error renaming {:?} to {:?}: {:?}", old_path, new_path, e);
+            skipped += 1;
+            continue;
+        }
+
+        // Companions keyed off the output file's name.
+        if let (Ok(old_rel), Ok(new_rel)) = (old_path.strip_prefix(&output_dir), new_path.strip_prefix(&output_dir)) {
+            let (old_original, new_original) = (originals_dir.join(old_rel), originals_dir.join(new_rel));
+            if old_original.exists() && !new_original.exists() {
+                if let Err(e) = fs::rename(&old_original, &new_original) {
+                    println!("Error renaming original {:?} to {:?}: {:?}", old_original, new_original, e);
+                }
+            }
+        }
+        let old_portable = old_path.with_file_name(format!("{} - Portable.mkv", stem));
+        let new_portable = old_path.with_file_name(format!("{} - Portable.mkv", new_stem));
+        if old_portable.exists() && !new_portable.exists() {
+            if let Err(e) = fs::rename(&old_portable, &new_portable) {
+                println!("Error renaming portable {:?} to {:?}: {:?}", old_portable, new_portable, e);
+            }
+        }
+
+        if media.confirmed_plays.borrow_mut().remove(&old_path) {
+            media.confirmed_plays.borrow_mut().insert(new_path.clone());
+            media.save_confirmed_plays();
+        }
+
+        for title in media.file_backed_titles.borrow_mut().iter_mut() {
+            if title.id == candidate.title_id {
+                title.path = new_path.clone();
+                title.file_name = format!("{}.mkv", new_stem);
+                title.mapped_media = Some(MediaId::SemanticNameKey(format!("{} - {}", folder, new_stem)));
+            }
+        }
+
+        // The unlabeled entries lose the file; their edition entries gain it.
+        for id in &candidate.mappables {
+            events.extend(get_tree_change_action_for_mappable(&media, id.clone()));
+            if let Some(sibling) = media.edition_sibling(id, edition) {
+                events.extend(get_tree_change_action_for_mappable(&media, sibling));
+            }
+        }
+        renamed += 1;
+    }
+
+    events.push(get_garbage_size(&media));
+    events.push(UiEvent::FormatDetectionFinished { renamed, skipped });
     events
 }
 
@@ -223,7 +331,7 @@ pub fn map_media(media: &MediaState, from: FileBackedTitleId, to: MappableMediaI
                         let episodes = media.tv_show_episodes.borrow();
                         if let Some(episode) = episodes.iter().find(|e| e.id == *ep_id) {
                             if let Some(show_key) = media.tv_show_key(&episode.show_id) {
-                                Some(vec![show_key, format!("{}.mkv", episode.series_key)])
+                                Some(vec![show_key, format!("{}.mkv", episode.file_stem())])
                             } else {
                                 None
                             }
@@ -298,12 +406,12 @@ pub fn lookup_film(media: &MediaState, tmdb_id: String, tmdb_api_key: Option<Str
 
     media.push_film(&film);
 
-    let mut results = vec![
-        get_add_tree_item_for_film(&media, film.feature_presentation_video().id.0, film.id.0.to_string(), film.name.clone(), "Feature Presentation".to_owned())
-    ];
+    let mut results: Vec<UiEvent> = film.feature_presentation_videos().into_iter()
+        .map(|video| get_add_tree_item_for_film(&media, video.id.0.clone(), film.id.0.to_string(), film.name.clone(), RowLabel::film_video(&video)))
+        .collect();
 
     results.extend(
-        videos.results.into_iter().map(|video| get_add_tree_item_for_film(&media, video.id, film.id.0.to_string(), film.name.clone(), format!("{} - {}", video.r#type, video.name)))
+        videos.results.into_iter().map(|video| get_add_tree_item_for_film(&media, video.id, film.id.0.to_string(), film.name.clone(), RowLabel { title: video.name, tag: Some(video.r#type), show_formats: false, format: None, group: None }))
     );
 
     results
@@ -339,7 +447,7 @@ pub fn lookup_tv(media: &MediaState, tmdb_id: String, tmdb_api_key: Option<Strin
         let episodes: Vec<TvShowEpisode> = season.episodes.into_iter().map(|v| {
             let builder = TvShowEpisodeBuilder::from(v);
             builder.build_with_show(&show)
-        }).collect();
+        }).flat_map(|e| e.with_editions()).collect();
 
         for episode in &episodes {
             results.push(get_add_tree_item_for_tv_show(
@@ -347,7 +455,7 @@ pub fn lookup_tv(media: &MediaState, tmdb_id: String, tmdb_api_key: Option<Strin
                 episode.id.0.to_string(),
                 show.id.0.to_string(),
                 show.name.clone(),
-                format!("{} - {}", episode.series_key, episode.name)
+                RowLabel::episode(episode),
             ));
         }
         media.push_tv_show_episodes(episodes);
@@ -552,7 +660,7 @@ pub fn confirm_play(media: &MediaState, id: MappableMediaId) -> Vec<UiEvent> {
                 events.push(UiEvent::ChangeTreeItem {
                     tree: Tree::Files,
                     id: title.id.0.clone(),
-                    change: ChangeColor(if title.file_name.contains(".d") { "red".to_owned() } else { "cyan".to_owned() })
+                    change: Update { status: if title.file_name.contains(".d") { ItemStatus::Condemned } else { ItemStatus::Garbage } }
                 });
             }
         }
@@ -722,7 +830,7 @@ pub fn delete_title(media: &MediaState, id: FileBackedTitleId) -> Vec<UiEvent> {
         events.push(UiEvent::ChangeTreeItem {
             tree: Tree::Files,
             id: id.0.clone(),
-            change: ChangeColor("red".to_owned()),
+            change: Update { status: ItemStatus::Condemned },
         });
     }
 
@@ -764,7 +872,7 @@ pub fn undelete_title(media: &MediaState, id: FileBackedTitleId) -> Vec<UiEvent>
         events.push(UiEvent::ChangeTreeItem {
             tree: Tree::Files,
             id: id.0.clone(),
-            change: ChangeColor("Default".to_owned()),
+            change: Update { status: ItemStatus::Idle },
         });
     }
 
@@ -785,7 +893,9 @@ pub fn unidentify_tv_episode(media: &MediaState, id: TvEpisodeId) -> Vec<UiEvent
             if let Some(episode) = episodes.iter().find(|e| e.id == id) {
                 let titles = media.file_backed_titles.borrow();
                 if let Some(title) = titles.iter().find(|t| t.id == title_id) {
-                    info = Some((title.id.clone(), title.path.clone(), episode.show_name.clone(), episode.series_key.clone()));
+                    // Use the file's own stem so a combined `S01E01-E02` keeps its range.
+                    let stem = title.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| episode.series_key.clone());
+                    info = Some((title.id.clone(), title.path.clone(), episode.show_name.clone(), stem));
                 }
             }
         }
@@ -830,14 +940,91 @@ pub fn unidentify_tv_episode(media: &MediaState, id: TvEpisodeId) -> Vec<UiEvent
                     id: title.id.0.clone(),
                     parent_id: None,
                     parent_text: title.collection.clone(),
-                    text: title.file_name.clone(),
-                    color: if title.marked_for_deletion(&confirmed, &rsynced, &media.media_dir) { "red".to_owned() } else { "Default".to_owned() },
+                    label: RowLabel::plain(title.file_name.clone()),
+                    size: None,
+                    status: if title.marked_for_deletion(&confirmed, &rsynced, &media.media_dir) { ItemStatus::Condemned } else { ItemStatus::Idle },
                 },
                 after: None,
             });
         }
     }
 
+    events.push(get_garbage_size(&media));
+    events
+}
+
+/// Renames the file holding `id` (e.g. `S01E01.mkv`) to also cover the following episode
+/// (`S01E01-E02.mkv`), for episodes that were ripped catenated together. Repeating it on a
+/// combined file extends the range (`S01E01-E03.mkv`). The `originals/` backup and portable
+/// copy, if present, follow along, as does a confirmed play.
+pub fn combine_with_next(media: &MediaState, id: TvEpisodeId) -> Vec<UiEvent> {
+    let id = TvEpisodeId(strip_id_prefix(&id.0));
+    let media = unlock_media!(media);
+
+    let target = match media.get_combine_target(&id) {
+        Ok(target) => target,
+        Err(message) => return vec![UiEvent::ShowError { message }],
+    };
+    let Some(show_key) = media.tv_show_key(&target.show_id) else {
+        return vec![];
+    };
+
+    let old_path = target.path.clone();
+    let old_stem = old_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let new_stem = format!("{}{}", format_episode_range(target.season, target.first, target.last), target.suffix);
+    let new_path = old_path.with_file_name(format!("{}.mkv", new_stem));
+
+    if new_path.exists() {
+        return vec![UiEvent::ShowError { message: format!("Can't combine, {} already exists.", new_path.to_string_lossy()) }];
+    }
+
+    println!("Combining {:?} into {:?}", old_path, new_path);
+    if let Err(e) = fs::rename(&old_path, &new_path) {
+        return vec![UiEvent::ShowError { message: format!("Failed to rename {} to {}: {}", old_path.to_string_lossy(), new_path.to_string_lossy(), e) }];
+    }
+
+    // Companion files keyed off the output file's name.
+    let output_dir = media.media_dir.join("output");
+    if let (Ok(old_rel), Ok(new_rel)) = (old_path.strip_prefix(&output_dir), new_path.strip_prefix(&output_dir)) {
+        let originals_dir = media.media_dir.join("originals");
+        let (old_original, new_original) = (originals_dir.join(old_rel), originals_dir.join(new_rel));
+        if old_original.exists() {
+            if let Err(e) = fs::rename(&old_original, &new_original) {
+                println!("Error renaming original {:?} to {:?}: {:?}", old_original, new_original, e);
+            }
+        }
+    }
+    let old_portable = old_path.with_file_name(format!("{} - Portable.mkv", old_stem));
+    if old_portable.exists() {
+        let new_portable = new_path.with_file_name(format!("{} - Portable.mkv", new_stem));
+        if let Err(e) = fs::rename(&old_portable, &new_portable) {
+            println!("Error renaming portable {:?} to {:?}: {:?}", old_portable, new_portable, e);
+        }
+    }
+
+    let was_confirmed = media.confirmed_plays.borrow_mut().remove(&old_path);
+    if was_confirmed {
+        media.confirmed_plays.borrow_mut().insert(new_path.clone());
+        media.save_confirmed_plays();
+    }
+
+    for title in media.file_backed_titles.borrow_mut().iter_mut() {
+        if title.path == old_path {
+            title.path = new_path.clone();
+            title.file_name = format!("{}.mkv", new_stem);
+            title.mapped_media = Some(MediaId::SemanticNameKey(format!("{} - {}", show_key, new_stem)));
+        }
+    }
+
+    let covered: Vec<TvEpisodeId> = media.tv_show_episodes.borrow().iter()
+        .filter(|e| e.show_id == target.show_id && e.season_number == target.season && (target.first..=target.last).contains(&e.number) && e.version == target.version)
+        .map(|e| e.id.clone())
+        .collect();
+
+    let mut events = Vec::new();
+    for episode_id in covered {
+        events.extend(get_tree_change_action_for_mappable(&media, MappableMediaId::TvEpisode(episode_id)));
+    }
     events.push(get_garbage_size(&media));
     events
 }
@@ -1166,25 +1353,11 @@ pub fn reencode_tv_episode(media: &MediaState, id: TvEpisodeId, command_str: Str
     let (current_path, originals_path) = {
         let media = unlock_media!(media);
 
-        // 1. Find the episode and its current path
-        let episode_info = {
-            let episodes = media.tv_show_episodes.borrow();
-            let tv_shows = media.tv_shows.borrow();
-            episodes.iter().find(|e| e.id == id).and_then(|e| {
-                tv_shows.iter().find(|s| s.id == e.show_id).map(|s| (s.show_key.clone(), e.series_key.clone()))
-            })
-        };
-
-        let Some((show_key, series_key)) = episode_info else {
-            println!("Episode info not found for reencode: {:?}", id);
+        // 1. Find the episode's current path (may be a combined `S01E01-E02` file)
+        let Some(current_path) = media.get_output_path_for_episode(&id) else {
+            println!("Episode file not found for reencode: {:?}", id);
             return vec![];
         };
-
-        let current_rel_path = vec![show_key, format!("{}.mkv", series_key)];
-        let mut current_path = media.media_dir.join("output");
-        for part in &current_rel_path {
-            current_path = current_path.join(part);
-        }
 
         if !current_path.exists() {
             println!("File not found for reencode: {:?}", current_path);
@@ -1192,10 +1365,10 @@ pub fn reencode_tv_episode(media: &MediaState, id: TvEpisodeId, command_str: Str
         }
 
         // 2. Determine the "originals" path
-        let mut originals_path = media.media_dir.join("originals");
-        for part in &current_rel_path {
-            originals_path = originals_path.join(part);
-        }
+        let Ok(current_rel_path) = current_path.strip_prefix(media.media_dir.join("output")) else {
+            return vec![];
+        };
+        let originals_path = media.media_dir.join("originals").join(current_rel_path);
 
         if originals_path.exists() {
             println!("File already encoded (original exists): {:?}", originals_path);
@@ -1349,13 +1522,13 @@ pub fn unidentify_film_video(media: &MediaState, id: FilmVideoId) -> Vec<UiEvent
             if let Some(video) = videos.iter().find(|v| v.id == id) {
                 let titles = media.file_backed_titles.borrow();
                 if let Some(title) = titles.iter().find(|t| t.id == title_id) {
-                    info = Some((title.id.clone(), title.path.clone(), video.film_name.clone(), video.name.clone()));
+                    info = Some((title.id.clone(), title.path.clone(), video.film_name.clone(), video.name.clone(), video.version.clone()));
                 }
             }
         }
     }
 
-    if let Some((title_id, source_path, film_name, video_name)) = info {
+    if let Some((title_id, source_path, film_name, video_name, version)) = info {
         let dest_folder = media.media_dir.join("Lost & Found");
         if let Err(e) = fs::create_dir_all(&dest_folder) {
             println!("Error creating directory {:?}: {:?}", dest_folder, e);
@@ -1364,6 +1537,8 @@ pub fn unidentify_film_video(media: &MediaState, id: FilmVideoId) -> Vec<UiEvent
 
         let dest_file_name = if video_name == "Feature Presentation" {
             format!("{} - {}.mkv", film_name, film_name)
+        } else if let Some(version) = version {
+            format!("{} - {} - {}.mkv", film_name, film_name, version)
         } else {
             format!("{} - {}.mkv", film_name, video_name)
         };
@@ -1398,8 +1573,9 @@ pub fn unidentify_film_video(media: &MediaState, id: FilmVideoId) -> Vec<UiEvent
                     id: title.id.0.clone(),
                     parent_id: None,
                     parent_text: title.collection.clone(),
-                    text: title.file_name.clone(),
-                    color: if title.marked_for_deletion(&confirmed, &rsynced, &media.media_dir) { "red".to_owned() } else { "Default".to_owned() },
+                    label: RowLabel::plain(title.file_name.clone()),
+                    size: None,
+                    status: if title.marked_for_deletion(&confirmed, &rsynced, &media.media_dir) { ItemStatus::Condemned } else { ItemStatus::Idle },
                 },
                 after: None,
             });
@@ -1841,7 +2017,7 @@ pub fn match_scan(media: &MediaState, id: FileBackedTitleId, command_str: String
     let episodes_with_stills = {
         let media = unlock_media!(media);
         let episodes = media.tv_show_episodes.borrow();
-        episodes.iter().filter(|e| e.still_path.is_some()).cloned().collect::<Vec<_>>()
+        episodes.iter().filter(|e| e.still_path.is_some() && e.version.is_none()).cloned().collect::<Vec<_>>()
     };
 
     if episodes_with_stills.is_empty() {
@@ -2261,7 +2437,7 @@ pub fn collect_garbage(media: &MediaState) -> Vec<UiEvent> {
             events.push(UiEvent::ChangeTreeItem {
                 tree,
                 id: raw_id,
-                change: ChangeColor("Default".to_owned()),
+                change: Update { status: ItemStatus::Idle },
             });
         }
     }
@@ -2616,7 +2792,95 @@ pub struct UsbStatus {
     total_bytes: u64,
 }
 
+/// Hotplugged partitions we've already seen sitting unmounted, keyed by device path.
+/// `None` = still inside the grace period (first-seen time); the value flips to
+/// "attempted" once we've tried mounting, so a drive the user later unmounts by
+/// hand isn't remounted behind their back. Entries vanish when the device does.
+static UNMOUNTED_SEEN: OnceLock<Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>> = OnceLock::new();
+
+/// (device, mountpoint) pairs that rkwb itself mounted, so it only ever unmounts
+/// drives it mounted. In-memory only: after a restart rkwb forgets and leaves them be.
+static OUR_MOUNTS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+/// How long to give the desktop's own automounter (KDE, udiskie, ...) to mount a
+/// newly inserted drive before we step in.
+const AUTOMOUNT_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Mounts removable, filesystem-bearing partitions that nobody else mounted (e.g.
+/// under Hyprland, which has no automounter). Uses `udisksctl`, so it needs no root
+/// and races harmlessly with other automounters (udisks reports "already mounted").
+/// Cheap enough to call from the UI poll; the actual mount runs on a thread.
+fn automount_removable() {
+    let Ok(out) = std::process::Command::new("lsblk")
+        .args(["-J", "-o", "PATH,TYPE,HOTPLUG,FSTYPE,MOUNTPOINTS"])
+        .output() else { return };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return };
+    let Some(devs) = v["blockdevices"].as_array() else { return };
+
+    // Flatten disks and their children; keep hotplug partitions/bare filesystems only.
+    let mut candidates: Vec<&serde_json::Value> = Vec::new();
+    for d in devs {
+        candidates.push(d);
+        if let Some(ch) = d["children"].as_array() { candidates.extend(ch.iter()); }
+    }
+    let mut unmounted = Vec::new();
+    for d in candidates {
+        let hotplug = d["hotplug"].as_bool().unwrap_or(false);
+        let has_fs = d["fstype"].as_str().is_some_and(|f| !f.is_empty() && f != "swap" && f != "crypto_LUKS");
+        let mounted = d["mountpoints"].as_array().is_some_and(|m| m.iter().any(|x| !x.is_null()));
+        if hotplug && has_fs && !mounted {
+            if let Some(path) = d["path"].as_str() { unmounted.push(path.to_string()); }
+        }
+    }
+
+    let mut seen = UNMOUNTED_SEEN.get_or_init(Default::default).lock().unwrap();
+    seen.retain(|path, _| unmounted.contains(path));
+    for path in unmounted {
+        let entry = seen.entry(path.clone()).or_insert((std::time::Instant::now(), false));
+        if !entry.1 && entry.0.elapsed() >= AUTOMOUNT_GRACE {
+            entry.1 = true;
+            thread::spawn(move || {
+                match std::process::Command::new("udisksctl").args(["mount", "--no-user-interaction", "-b", &path]).output() {
+                    Ok(o) => {
+                        let stdout = String::from_utf8_lossy(&o.stdout);
+                        println!("[rust] automount {}: {}{}", path, stdout.trim(), String::from_utf8_lossy(&o.stderr).trim());
+                        // "Mounted /dev/sda1 at /run/media/ryan/LABEL" (older versions end with a '.')
+                        if o.status.success() {
+                            if let Some(mp) = stdout.trim().split_once(" at ").map(|(_, m)| m.trim_end_matches('.')) {
+                                OUR_MOUNTS.lock().unwrap().push((path.clone(), PathBuf::from(mp)));
+                            }
+                        }
+                    }
+                    Err(e) => println!("[rust] automount {} failed to run udisksctl: {}", path, e),
+                }
+            });
+        }
+    }
+}
+
+/// Unmounts (via udisks) any of the given mount roots that rkwb mounted itself.
+fn unmount_ours(mounts: &[PathBuf], on_progress: &impl Fn(UiEvent)) {
+    let ours: Vec<(String, PathBuf)> = {
+        let mut guard = OUR_MOUNTS.lock().unwrap();
+        let (hit, keep) = guard.drain(..).partition(|(_, mp)| mounts.contains(mp));
+        *guard = keep;
+        hit
+    };
+    for (dev, mp) in ours {
+        match std::process::Command::new("udisksctl").args(["unmount", "--no-user-interaction", "-b", &dev]).output() {
+            Ok(o) if o.status.success() => on_progress(UiEvent::CopyOutput(format!("Unmounted {} - safe to remove", mp.display()))),
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                println!("[rust] unmount {} failed: {}", dev, err.trim());
+                on_progress(UiEvent::CopyOutput(format!("Could not unmount {}: {}", mp.display(), err.trim())));
+            }
+            Err(e) => println!("[rust] unmount {} failed to run udisksctl: {}", dev, e),
+        }
+    }
+}
+
 pub fn usb_status() -> UsbStatus {
+    automount_removable();
     let mounts = find_usb_mounts();
     let files = find_mkv_files_on_mounts(&mounts);
     let total_bytes = files.iter()
@@ -2650,6 +2914,8 @@ pub fn copy_from_usb(media: &MediaState, delete_source: bool, on_progress: impl 
     let files_to_copy = find_mkv_files_on_mounts(&mounts);
 
     let mut copied_anything = false;
+    // Only unmount if every file copied (and deleted, if asked) cleanly.
+    let mut all_ok = true;
 
     if files_to_copy.is_empty() {
         on_progress(UiEvent::CopyOutput("No MKV files found on USB".to_string()));
@@ -2675,6 +2941,7 @@ pub fn copy_from_usb(media: &MediaState, delete_source: bool, on_progress: impl 
         if !dest_folder.exists() {
             if let Err(e) = fs::create_dir_all(&dest_folder) {
                 println!("[rust] Failed to create dest dir {:?}: {:?}", dest_folder, e);
+                all_ok = false;
                 continue;
             }
         }
@@ -2694,6 +2961,7 @@ pub fn copy_from_usb(media: &MediaState, delete_source: bool, on_progress: impl 
                         if let Err(e) = fs::remove_file(src_file) {
                             println!("[rust] Failed to delete {:?}: {:?}", src_file, e);
                             on_progress(UiEvent::CopyOutput(format!("Error: failed to delete {}: {:?}", file_name_str, e)));
+                            all_ok = false;
                         } else {
                             // We just deleted a file, not swept the drive - only remove
                             // directories that are now empty as a direct result, walking
@@ -2716,13 +2984,19 @@ pub fn copy_from_usb(media: &MediaState, delete_source: bool, on_progress: impl 
                     } else {
                         println!("[rust] Not deleting {:?}: copy could not be verified ({} vs {} bytes)", src_file, dest_len, bytes_copied);
                         on_progress(UiEvent::CopyOutput(format!("Error: copy of {} could not be verified, not deleting source", file_name_str)));
+                        all_ok = false;
                     }
                 }
             }
             Err(e) => {
                 println!("[rust]   Failed to copy {:?} to {:?}: {:?}", src_file, dest_file, e);
+                all_ok = false;
             }
         }
+    }
+
+    if all_ok && !files_to_copy.is_empty() {
+        unmount_ours(&mounts, &on_progress);
     }
 
     if copied_anything {
@@ -3214,7 +3488,7 @@ pub fn process_cuts(media: &MediaState, command_str: String, on_progress: impl F
                 let info = {
                     let episodes = m.tv_show_episodes.borrow();
                     episodes.iter().find(|e| e.id == *ep_id)
-                        .and_then(|e| m.tv_show_key(&e.show_id).map(|sk| (sk, e.series_key.clone(), e.show_id.0.clone())))
+                        .and_then(|e| m.tv_show_key(&e.show_id).map(|sk| (sk, e.file_stem(), e.show_id.0.clone())))
                 };
                 match info {
                     Some((show_key, series_key, show_id)) => {

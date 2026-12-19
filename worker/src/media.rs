@@ -194,6 +194,51 @@ impl MediaState {
         }
     }
 
+    /// Encoded files in `output/` that are identified as an unlabeled episode or feature
+    /// presentation, i.e. have no DVD / Blu-ray / 4K edition yet. A combined episode file
+    /// is one entry covering several mappables.
+    pub fn unformatted_titles(&self) -> Vec<UnformattedTitle> {
+        let mut found: Vec<UnformattedTitle> = Vec::new();
+        let mut add = |id: MappableMediaId| {
+            let Some(title_id) = self.get_title_id_for_mappable(&id) else { return };
+            if let Some(existing) = found.iter_mut().find(|t| t.title_id == title_id) {
+                existing.mappables.push(id);
+                return;
+            }
+            let titles = self.file_backed_titles.borrow();
+            if let Some(title) = titles.iter().find(|t| t.id == title_id && self.is_in_output_dir(&t.path)) {
+                found.push(UnformattedTitle { title_id, path: title.path.clone(), mappables: vec![id] });
+            }
+        };
+        for episode in self.tv_show_episodes.borrow().iter().filter(|e| e.version.is_none()) {
+            add(MappableMediaId::TvEpisode(episode.id.clone()));
+        }
+        for video in self.film_videos.borrow().iter().filter(|v| v.ty == "FeaturePresentation" && v.version.is_none()) {
+            add(MappableMediaId::FilmVideo(video.id.clone()));
+        }
+        found
+    }
+
+    /// The entry for the same episode / film in a specific edition slot.
+    pub fn edition_sibling(&self, id: &MappableMediaId, version: &str) -> Option<MappableMediaId> {
+        match id {
+            MappableMediaId::TvEpisode(eid) => {
+                let episodes = self.tv_show_episodes.borrow();
+                let base = episodes.iter().find(|e| e.id == *eid)?;
+                episodes.iter()
+                    .find(|e| e.tmdb_id == base.tmdb_id && e.show_id == base.show_id && e.version.as_deref() == Some(version))
+                    .map(|e| MappableMediaId::TvEpisode(e.id.clone()))
+            }
+            MappableMediaId::FilmVideo(vid) => {
+                let videos = self.film_videos.borrow();
+                let base = videos.iter().find(|v| v.id == *vid)?;
+                videos.iter()
+                    .find(|v| v.film_id == base.film_id && v.ty == base.ty && v.version.as_deref() == Some(version))
+                    .map(|v| MappableMediaId::FilmVideo(v.id.clone()))
+            }
+        }
+    }
+
     pub fn get_mappables_for_title(&self, title_id: &FileBackedTitleId) -> Vec<MappableMediaId> {
         let titles = self.file_backed_titles.borrow();
         let Some(title) = titles.iter().find(|t| t.id == *title_id) else {
@@ -207,28 +252,12 @@ impl MediaState {
                 MediaId::SemanticNameKey(key) => {
                     let mut result = Vec::new();
                     for episode in self.tv_show_episodes.borrow().iter() {
-                        if let Some(show_key) = self.tv_show_key(&episode.show_id) {
-                            let expected_key = format!("{} - {}", show_key, episode.series_key);
-                            if *key == expected_key {
-                                result.push(MappableMediaId::TvEpisode(episode.id.clone()));
-                                continue;
-                            }
-                            let expected_key_with_name = format!("{} - {} - {}", show_key, episode.series_key, episode.name);
-                            if *key == expected_key_with_name {
-                                result.push(MappableMediaId::TvEpisode(episode.id.clone()));
-                            }
+                        if self.episode_matches_key(key, episode) {
+                            result.push(MappableMediaId::TvEpisode(episode.id.clone()));
                         }
                     }
                     for video in self.film_videos.borrow().iter() {
-                        if video.ty == "FeaturePresentation" {
-                            let expected_key = format!("{} - {}", video.film_key, video.film_key);
-                            if *key == expected_key {
-                                result.push(MappableMediaId::FilmVideo(video.id.clone()));
-                                continue;
-                            }
-                        }
-                        let expected_key_with_name = format!("{} - {}", video.film_key, video.name);
-                        if *key == expected_key_with_name {
+                        if video.matches_key(key) {
                             result.push(MappableMediaId::FilmVideo(video.id.clone()));
                         }
                     }
@@ -320,6 +349,9 @@ pub struct TvShowEpisode {
     pub series_key: String,
     pub still_path: Option<String>,
     pub still_hash: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    /// Edition this entry stands for ("DVD", "Blu-ray", "4K"), or `None` for the plain,
+    /// unlabeled episode. Every TMDb episode gets one entry per slot, like film editions.
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -346,7 +378,18 @@ pub struct FilmVideo {
     pub(crate) ty: String,
     pub(crate) film_name: String,
     pub(crate) film_key: String,
+    /// Set for feature presentations that are one of several editions of the same film
+    /// (e.g. "DVD", "Blu-ray"). `None` for the plain, unlabeled feature presentation and
+    /// for extras.
+    pub(crate) version: Option<String>,
 }
+
+/// Editions of a film that can be kept side by side. One slot per edition means a film can
+/// have at most one copy at each quality tier. On disk these follow Emby's multi-version
+/// naming: `<Film Folder>/<Film Folder> - <label>.mkv`.
+pub const FILM_VERSIONS: &[&str] = &["DVD", "Blu-ray", "4K"];
+
+const FEATURE_PRESENTATION: &str = "Feature Presentation";
 
 #[derive(Clone)]
 pub struct FileBackedTitle {
@@ -357,6 +400,63 @@ pub struct FileBackedTitle {
     pub(crate) collection: String,
     pub(crate) file_name: String,
     pub(crate) file_size: u64,
+}
+
+/// An identified file with no edition label. See `MediaState::unformatted_titles`.
+pub struct UnformattedTitle {
+    pub title_id: FileBackedTitleId,
+    pub path: PathBuf,
+    pub mappables: Vec<MappableMediaId>,
+}
+
+/// Picks the edition slot a video of this size belongs in.
+pub fn edition_for_resolution(width: u32, height: u32) -> &'static str {
+    if width >= 3000 || height >= 2000 {
+        "4K"
+    } else if width >= 1200 {
+        "Blu-ray"
+    } else {
+        "DVD"
+    }
+}
+
+/// Result of `MediaState::get_combine_target`: the file to rename and the episode range
+/// (`first..=last`, inclusive of the newly absorbed episode) it will cover afterwards.
+pub struct CombineTarget {
+    pub path: PathBuf,
+    /// ` - <edition>` when the file is an edition, so renames keep it. Empty otherwise.
+    pub suffix: String,
+    pub version: Option<String>,
+    pub next_series_key: String,
+    pub show_id: TvShowId,
+    pub season: usize,
+    pub first: usize,
+    pub last: usize,
+}
+
+/// Parses an episode file stem: `S01E01` -> (1, 1, 1), `S01E01-E03` -> (1, 1, 3).
+pub fn parse_episode_range(stem: &str) -> Option<(usize, usize, usize)> {
+    let rest = stem.strip_prefix('S')?;
+    let (season, rest) = rest.split_once('E')?;
+    let (first, last) = match rest.split_once("-E") {
+        Some((first, last)) => (first, last),
+        None => (rest, rest),
+    };
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(season) || !all_digits(first) || !all_digits(last) {
+        return None;
+    }
+    let (season, first, last) = (season.parse().ok()?, first.parse().ok()?, last.parse().ok()?);
+    (first <= last).then_some((season, first, last))
+}
+
+/// Inverse of `parse_episode_range`: `S01E01` for a single episode, `S01E01-E03` for a range.
+pub fn format_episode_range(season: usize, first: usize, last: usize) -> String {
+    if first == last {
+        format!("S{:0>2}E{:0>2}", season, first)
+    } else {
+        format!("S{:0>2}E{:0>2}-E{:0>2}", season, first, last)
+    }
 }
 
 /// In-progress "cuts" operation for a single source title. Lives only in memory --
@@ -599,22 +699,12 @@ impl MediaState {
                     match id {
                         MappableMediaId::TvEpisode(episode_id) => {
                             if let Some(episode) = self.tv_show_episodes.borrow().iter().find(|e| e.id == *episode_id) {
-                                if let Some(show_key) = self.tv_show_key(&episode.show_id) {
-                                    let expected_key = format!("{} - {}", show_key, episode.series_key);
-                                    if *key == expected_key { return true; }
-                                    let expected_key_with_name = format!("{} - {} - {}", show_key, episode.series_key, episode.name);
-                                    return *key == expected_key_with_name;
-                                }
+                                return self.episode_matches_key(key, episode);
                             }
                         }
                         MappableMediaId::FilmVideo(film_video_id) => {
                             if let Some(video) = self.film_videos.borrow().iter().find(|v| v.id == *film_video_id) {
-                                if video.ty == "FeaturePresentation" {
-                                    let expected_key = format!("{} - {}", video.film_key, video.film_key);
-                                    if *key == expected_key { return true; }
-                                }
-                                let expected_key_with_name = format!("{} - {}", video.film_key, video.name);
-                                return *key == expected_key_with_name;
+                                return video.matches_key(key);
                             }
                         }
                     }
@@ -623,6 +713,83 @@ impl MediaState {
             }
             false
         }).map(|title| title.id.clone())
+    }
+
+    /// Whether a `SemanticNameKey` (`"<show_key> - <file stem>"`) refers to `episode`. Accepts
+    /// `S01E01`, `S01E01 - <episode name>`, and combined files like `S01E01-E03`, which
+    /// cover every episode in the range.
+    fn episode_matches_key(&self, key: &str, episode: &TvShowEpisode) -> bool {
+        let Some(show_key) = self.tv_show_key(&episode.show_id) else {
+            return false;
+        };
+        let Some(stem) = key.strip_prefix(&format!("{} - ", show_key)) else {
+            return false;
+        };
+        // Editions are stored as `<stem> - <edition>`; the stem must carry this episode's.
+        let edition = FILM_VERSIONS.iter().find(|v| stem.ends_with(&format!(" - {}", v)));
+        if edition.map(|v| v.to_string()) != episode.version {
+            return false;
+        }
+        let stem = match edition {
+            Some(v) => &stem[..stem.len() - v.len() - 3],
+            None => stem,
+        };
+        if stem == episode.series_key || stem == format!("{} - {}", episode.series_key, episode.name) {
+            return true;
+        }
+        match parse_episode_range(stem) {
+            Some((season, first, last)) => season == episode.season_number && (first..=last).contains(&episode.number),
+            None => false,
+        }
+    }
+
+    /// Path of the file in `output/` that currently holds this episode, if any. Unlike
+    /// building `<show_key>/<series_key>.mkv`, this also finds combined `S01E01-E02` files.
+    pub fn get_output_path_for_episode(&self, id: &TvEpisodeId) -> Option<PathBuf> {
+        let tid = self.get_title_id_for_mappable(&MappableMediaId::TvEpisode(id.clone()))?;
+        self.file_backed_titles.borrow().iter()
+            .find(|t| t.id == tid && self.is_in_output_dir(&t.path))
+            .map(|t| t.path.clone())
+    }
+
+    /// Works out what "Combine with Next" would do for the file holding `id`: the file's
+    /// current path, the episode it would absorb, and the range it would then cover.
+    pub fn get_combine_target(&self, id: &TvEpisodeId) -> Result<CombineTarget, String> {
+        let episodes = self.tv_show_episodes.borrow();
+        let Some(episode) = episodes.iter().find(|e| e.id == *id) else {
+            return Err("Episode not found.".to_owned());
+        };
+        let Some(path) = self.get_output_path_for_episode(id) else {
+            return Err(format!("{} has no file to combine.", episode.series_key));
+        };
+
+        // The file may already be a combined range; extend from its end, not from `episode`.
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let suffix = episode.version.as_ref().map(|v| format!(" - {}", v)).unwrap_or_default();
+        let stem = stem.strip_suffix(&suffix).unwrap_or(&stem).to_owned();
+        let (season, first, last) = parse_episode_range(&stem)
+            .unwrap_or((episode.season_number, episode.number, episode.number));
+
+        let Some(next) = episodes.iter().find(|e| e.show_id == episode.show_id && e.season_number == season && e.number == last + 1 && e.version == episode.version) else {
+            return Err(format!("{} is the last episode of the season.", format_episode_range(season, first, last)));
+        };
+
+        if let Some(next_path) = self.get_output_path_for_episode(&next.id) {
+            if next_path != path {
+                return Err(format!("{} already has its own file: {}", next.series_key, next_path.to_string_lossy()));
+            }
+        }
+
+        Ok(CombineTarget {
+            path,
+            suffix,
+            version: episode.version.clone(),
+            next_series_key: next.series_key.clone(),
+            show_id: episode.show_id.clone(),
+            season,
+            first,
+            last: last + 1,
+        })
     }
 
     pub fn get_mappable_text(&self, id: &MappableMediaId) -> Option<String> {
@@ -677,7 +844,7 @@ impl MediaState {
     }
 
     pub fn push_film_owned(&self, film: Film) {
-        self.push_film_videos(vec![film.feature_presentation_video()]);
+        self.push_film_videos(film.feature_presentation_videos());
         self.films.borrow_mut().push(film);
     }
 
@@ -694,7 +861,7 @@ impl MediaState {
     }
 
     pub fn push_film(&self, film: &Film) {
-        self.push_film_videos(vec![film.feature_presentation_video()]);
+        self.push_film_videos(film.feature_presentation_videos());
         self.films.borrow_mut().push(film.to_owned());
     }
 
@@ -846,6 +1013,37 @@ impl TvShowEpisode {
     }
 }
 
+impl TvShowEpisode {
+    /// This episode's own entry for one edition slot, e.g. "DVD".
+    pub fn with_version(&self, version: &str) -> TvShowEpisode {
+        let slug: String = version
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect();
+        TvShowEpisode {
+            id: TvEpisodeId(format!("{}.{}", self.id.0, slug)),
+            version: Some(version.to_owned()),
+            ..self.clone()
+        }
+    }
+
+    /// The unlabeled episode followed by one entry per edition slot.
+    pub fn with_editions(self) -> Vec<TvShowEpisode> {
+        let mut all: Vec<_> = FILM_VERSIONS.iter().map(|v| self.with_version(v)).collect();
+        all.insert(0, self);
+        all
+    }
+
+    /// File name (without extension) this episode is stored under: `S01E02`, with
+    /// ` - <edition>` appended for a specific edition, as Emby expects.
+    pub fn file_stem(&self) -> String {
+        match &self.version {
+            Some(version) => format!("{} - {}", self.series_key, version),
+            None => self.series_key.clone(),
+        }
+    }
+}
+
 impl Film {
     pub fn id(&self) -> &str {
         self.id.0.as_str()
@@ -859,17 +1057,39 @@ impl Film {
         self.film_key.as_str()
     }
 
-    /// Creates the default presentation video for this film.
+    /// Creates the default (unlabeled) presentation video for this film.
     pub fn feature_presentation_video(&self) -> FilmVideo {
         FilmVideo {
             id: FilmVideoId(format!("fp.{}", self.id())),
             film_id: FilmId(self.id().to_owned()),
             tmdb_id: self.tmdb_id.to_string(),
-            name: "Feature Presentation".to_string(),
+            name: FEATURE_PRESENTATION.to_string(),
             ty: "FeaturePresentation".to_string(),
             film_name: self.name.clone(),
             film_key: self.film_key().to_owned(),
+            version: None,
         }
+    }
+
+    /// Creates the presentation video for one named edition of this film, e.g. "DVD".
+    pub fn feature_presentation_version(&self, version: &str) -> FilmVideo {
+        let slug: String = version
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect();
+        FilmVideo {
+            id: FilmVideoId(format!("fp.{}.{}", self.id(), slug)),
+            name: format!("{} - {}", FEATURE_PRESENTATION, version),
+            version: Some(version.to_owned()),
+            ..self.feature_presentation_video()
+        }
+    }
+
+    /// The unlabeled feature presentation followed by one slot per entry in `FILM_VERSIONS`.
+    pub fn feature_presentation_videos(&self) -> Vec<FilmVideo> {
+        std::iter::once(self.feature_presentation_video())
+            .chain(FILM_VERSIONS.iter().map(|v| self.feature_presentation_version(v)))
+            .collect()
     }
 }
 
@@ -886,11 +1106,33 @@ impl FilmVideo {
         self.film_key.as_str()
     }
 
+    /// File name (without extension) this video is stored under. Feature presentations are
+    /// named after the film folder, with ` - <version>` appended for a specific edition,
+    /// which is how Emby recognises several versions of one film. Extras use their name.
+    pub fn file_stem(&self) -> String {
+        if self.ty != "FeaturePresentation" {
+            return self.name.clone();
+        }
+        match &self.version {
+            Some(version) => format!("{} - {}", self.film_key, version),
+            None => self.film_key.clone(),
+        }
+    }
+
+    /// `SemanticNameKey` a file in `output/` gets when it sits at this video's location.
+    pub fn semantic_key(&self) -> String {
+        format!("{} - {}", self.film_key, self.file_stem())
+    }
+
+    pub fn matches_key(&self, key: &str) -> bool {
+        key == self.semantic_key() || key == format!("{} - {}", self.film_key, self.name)
+    }
+
     pub fn get_ideal_storage_path(&self) -> Vec<String> {
         if self.ty == "FeaturePresentation" {
             vec![
                 self.film_key.to_owned(),
-                format!("{}.mkv", self.film_key)
+                format!("{}.mkv", self.file_stem())
             ]
         } else {
             vec![
@@ -907,6 +1149,96 @@ impl MappableMediaId {
         match self {
             MappableMediaId::TvEpisode(id) => id.0.as_str(),
             MappableMediaId::FilmVideo(id) => id.0.as_str(),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episode_range_round_trips() {
+        assert_eq!(parse_episode_range("S01E01"), Some((1, 1, 1)));
+        assert_eq!(parse_episode_range("S01E01-E03"), Some((1, 1, 3)));
+        assert_eq!(parse_episode_range("S02E09-E10"), Some((2, 9, 10)));
+        assert_eq!(parse_episode_range("S01E03-E01"), None);
+        assert_eq!(parse_episode_range("S01E01 - Pilot"), None);
+        assert_eq!(parse_episode_range("S01E01 - Portable"), None);
+        assert_eq!(format_episode_range(1, 1, 1), "S01E01");
+        assert_eq!(format_episode_range(1, 1, 3), "S01E01-E03");
+        assert_eq!(format_episode_range(1, 99, 100), "S01E99-E100");
+    }
+
+    fn test_film() -> Film {
+        Film {
+            id: FilmId("603".to_owned()),
+            tmdb_id: 603,
+            name: "The Matrix".to_owned(),
+            overview: String::new(),
+            original_language: "en".to_owned(),
+            release_date: "1999-03-30".to_owned(),
+            runtime: None,
+            film_key: "The Matrix (1999) [tmdb=603]".to_owned(),
+            poster_path: None,
+        }
+    }
+
+    /// The key `read_local_media` derives for a file at `output/<rel_parts>`.
+    fn key_for_path(rel_parts: &[String]) -> String {
+        let file = rel_parts[1].replace(".mkv", "");
+        format!("{} - {}", rel_parts[0], file)
+    }
+
+    #[test]
+    fn editions_follow_resolution() {
+        assert_eq!(edition_for_resolution(720, 480), "DVD");
+        assert_eq!(edition_for_resolution(720, 576), "DVD");
+        assert_eq!(edition_for_resolution(1280, 720), "Blu-ray");
+        assert_eq!(edition_for_resolution(1920, 800), "Blu-ray");
+        assert_eq!(edition_for_resolution(1920, 1080), "Blu-ray");
+        assert_eq!(edition_for_resolution(3840, 2160), "4K");
+        assert_eq!(edition_for_resolution(3840, 1600), "4K");
+    }
+
+    #[test]
+    fn film_versions_use_emby_names_and_round_trip() {
+        let film = test_film();
+        let videos = film.feature_presentation_videos();
+        assert_eq!(videos.len(), 1 + FILM_VERSIONS.len());
+
+        let paths: Vec<_> = videos.iter().map(|v| v.get_ideal_storage_path()).collect();
+        assert_eq!(paths[0], ["The Matrix (1999) [tmdb=603]", "The Matrix (1999) [tmdb=603].mkv"]);
+        assert_eq!(paths[1], ["The Matrix (1999) [tmdb=603]", "The Matrix (1999) [tmdb=603] - DVD.mkv"]);
+        assert_eq!(paths[2], ["The Matrix (1999) [tmdb=603]", "The Matrix (1999) [tmdb=603] - Blu-ray.mkv"]);
+
+        // Ids are unique, and each file maps back to exactly its own slot.
+        for (i, video) in videos.iter().enumerate() {
+            let key = key_for_path(&paths[i]);
+            for (j, other) in videos.iter().enumerate() {
+                assert_eq!(other.matches_key(&key), i == j, "{} vs {}", video.name, other.name);
+            }
+            assert_eq!(videos.iter().filter(|v| v.id == video.id).count(), 1);
+        }
+    }
+
+    #[test]
+    fn film_extras_are_unaffected_by_versions() {
+        let film = test_film();
+        let extra = FilmVideo {
+            id: FilmVideoId("abc".to_owned()),
+            film_id: film.id.clone(),
+            tmdb_id: "abc".to_owned(),
+            name: "Official Trailer".to_owned(),
+            ty: "Trailer".to_owned(),
+            film_name: film.name.clone(),
+            film_key: film.film_key.clone(),
+            version: None,
+        };
+        assert_eq!(extra.get_ideal_storage_path(), ["The Matrix (1999) [tmdb=603]", "extras", "Official Trailer.mkv"]);
+        assert!(extra.matches_key("The Matrix (1999) [tmdb=603] - Official Trailer"));
+        for v in film.feature_presentation_videos() {
+            assert!(!extra.matches_key(&v.semantic_key()));
+            assert!(!v.matches_key("The Matrix (1999) [tmdb=603] - Official Trailer"));
         }
     }
 }

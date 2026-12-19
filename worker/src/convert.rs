@@ -63,6 +63,7 @@ impl FilmVideoBuilder {
             name: self.name,
             ty: self.ty,
             film_name: film.name.clone(),
+            version: None,
         }
     }
 }
@@ -115,6 +116,7 @@ impl TvShowEpisodeBuilder {
             series_key: self.series_key,
             still_path: self.still_path,
             still_hash: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            version: None,
         }
     }
 }

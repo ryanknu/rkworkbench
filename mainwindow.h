@@ -1,5 +1,7 @@
 #include <filesystem>
 #include <cstdint>
+#include <optional>
+#include <nlohmann/json_fwd.hpp>
 #include <unordered_map>
 #include <QMainWindow>
 #include <QStandardItemModel>
@@ -34,10 +36,10 @@ public:
 	Q_INVOKABLE
 	void processMessage(std::string message);
 
-	void _addTreeItem(std::string tree, std::string id, std::string parentId, std::string parentText, std::string text, std::string color, std::string after);
+	void _addTreeItem(std::string tree, std::string id, std::string parentId, std::string parentText, const nlohmann::json &item);
 	void _removeTreeItemById(std::string tree, std::string id);
-	void _changeTreeItemColor(std::string tree, std::string id, std::string color);
-	void _changeTreeItemText(std::string tree, std::string id, std::string text);
+	void _updateTreeItem(std::string tree, std::string id, std::string status);
+	void _detachEdition(QTreeView *tree, QStandardItemModel *model, QStandardItem *item);
 	void _selectTreeItem(std::string tree, std::string id);
 	void _changeGarbageSize(std::uint64_t size);
 	void _clearTrees();
@@ -97,6 +99,7 @@ private:
 	// show/film id to rsync once it completes, when "Rsync after encode" is
 	// enabled. Populated when the job is queued, consumed on CommandCompleted.
 	std::unordered_map<std::string, std::string> _encodeUploadTargets;
+	bool _formatPromptShown = false;
 
 	std::string _mediaDir;
 	std::string currentEncodingFile;
@@ -160,6 +163,9 @@ extern "C" {
 	void confirm_tv_episode_plays(const char* id);
 	void confirm_film_video_plays(const char* id);
 	void unidentify_tv_episode(const char* id);
+	void combine_tv_episode_with_next(const char* id);
+	void detect_formats();
+	char* get_combine_next_series_key(const char* id);
 	void unidentify_film_video(const char* id);
  void match_scan(const char* id, const char* command);
 	void fetch_tmdb_still(const char* id, bool is_tv);
