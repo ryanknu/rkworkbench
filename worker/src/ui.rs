@@ -38,11 +38,20 @@ pub(crate) struct RowLabel {
     /// Rows sharing a group under one parent are editions of the same thing and are shown
     /// as a single line in the UI.
     pub(crate) group: Option<String>,
+    /// Playing time of the row's file, shown on the title line (Files tree).
+    pub(crate) runtime_secs: Option<u64>,
+    /// Release year of a film, shown on the sub-line.
+    pub(crate) year: Option<String>,
 }
 
 impl RowLabel {
     pub(crate) fn plain(title: impl Into<String>) -> Self {
-        RowLabel { title: title.into(), tag: None, show_formats: false, format: None, group: None }
+        RowLabel { title: title.into(), tag: None, show_formats: false, format: None, group: None, runtime_secs: None, year: None }
+    }
+
+    pub(crate) fn with_runtime(mut self, runtime_secs: Option<u64>) -> Self {
+        self.runtime_secs = runtime_secs;
+        self
     }
 
     pub(crate) fn episode(episode: &TvShowEpisode) -> Self {
@@ -52,10 +61,12 @@ impl RowLabel {
             show_formats: true,
             format: episode.version.clone(),
             group: Some(episode.tmdb_id.to_string()),
+            runtime_secs: episode.runtime.map(|m| m as u64 * 60).filter(|s| *s > 0),
+            year: None,
         }
     }
 
-    pub(crate) fn film_video(video: &FilmVideo) -> Self {
+    pub(crate) fn film_video(video: &FilmVideo, film: Option<&crate::media::Film>) -> Self {
         if video.ty == "FeaturePresentation" {
             RowLabel {
                 title: "Feature Presentation".to_owned(),
@@ -63,9 +74,12 @@ impl RowLabel {
                 show_formats: true,
                 format: video.version.clone(),
                 group: Some(video.film_id.0.clone()),
+                runtime_secs: film.and_then(|f| f.runtime).map(|m| m as u64 * 60).filter(|s| *s > 0),
+                year: film.map(|f| f.release_date.chars().take(4).collect::<String>())
+                    .filter(|y| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit())),
             }
         } else {
-            RowLabel { title: video.name.clone(), tag: Some(video.ty.clone()), show_formats: false, format: None, group: None }
+            RowLabel { title: video.name.clone(), tag: Some(video.ty.clone()), show_formats: false, format: None, group: None, runtime_secs: None, year: None }
         }
     }
 }
@@ -85,10 +99,20 @@ pub enum TreeItemChange {
     Update { status: ItemStatus },
 }
 
+/// One file the bulk Match Scan identified, awaiting the user's go-ahead to rename it.
 #[derive(Serialize)]
-pub struct MatchResult {
-    pub diff: u32,
-    pub position_ms: u64,
+pub struct BulkMatch {
+    pub title_id: String,
+    pub file_name: String,
+    pub episode_id: String,
+    /// Human-readable episode, e.g. "Show S02E05 - Title".
+    pub episode: String,
+    /// The file name the file will have once identified.
+    pub new_name: String,
+    /// JPEG of the video frame that matched, and of the episode's reference still, so the
+    /// user can see for themselves that the match is right. Absent if it couldn't be made.
+    pub frame_path: Option<String>,
+    pub still_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -113,6 +137,11 @@ pub enum UiEvent {
     ShowError {
         message: String,
     },
+    BulkMatchResults {
+        matches: Vec<BulkMatch>,
+        /// File names that had no confident match.
+        unmatched: Vec<String>,
+    },
     ClearTrees,
     WorkerReady,
     RecalledConfirmedTmdbApiKey,
@@ -127,10 +156,6 @@ pub enum UiEvent {
     },
     SeekPlayer {
         position_ms: u64,
-    },
-    MatchResults {
-        tree: Tree,
-        results: std::collections::HashMap<String, MatchResult>,
     },
     SetTmdbStill {
         path: String,
@@ -237,7 +262,10 @@ enum Mode {
 /// Mapped media shouldn't appear in the media tree but rather a colored entry on the media tree.
 pub fn build_files_tree(state: &MediaState) -> Vec<UiEvent> {
     let confirmed = state.confirmed_plays.borrow();
-    state.file_backed_titles().iter().filter(|n| !n.is_mapped() && !state.is_in_originals_dir(n.path())).map(|file| {
+    let all_titles = state.file_backed_titles();
+    let titles: Vec<_> = all_titles.iter().filter(|n| !n.is_mapped() && !state.is_in_originals_dir(n.path())).collect();
+    let runtimes = probe_runtimes(&titles.iter().map(|t| t.path().to_path_buf()).collect::<Vec<_>>());
+    titles.into_iter().zip(runtimes).map(|(file, runtime)| {
         let status = if file.marked_for_deletion(&confirmed, &state.media_dir) {
             if file.file_name.contains(".d") { ItemStatus::Condemned } else { ItemStatus::Garbage }
         } else {
@@ -250,7 +278,7 @@ pub fn build_files_tree(state: &MediaState) -> Vec<UiEvent> {
                 id: file.id().to_owned(),
                 parent_id: None,
                 parent_text: file.collection().to_owned(),
-                label: RowLabel::plain(file.name()),
+                label: RowLabel::plain(file.name()).with_runtime(runtime),
                 status,
             },
             after: None,
@@ -281,6 +309,8 @@ pub fn build_films_tree(state: &MediaState) -> Vec<UiEvent> {
     state.film_videos().iter().map(|film| {
         let id = MappableMediaId::FilmVideo(film.id.clone());
         let status = mappable_status(state, &id);
+        let films = state.films();
+        let film_data = films.iter().find(|f| f.id == film.film_id);
 
         UiEvent::AddTreeItem {
             tree: Tree::Films,
@@ -288,7 +318,7 @@ pub fn build_films_tree(state: &MediaState) -> Vec<UiEvent> {
                 id: film.id().to_owned(),
                 parent_id: Some(film.film_id.0.clone()),
                 parent_text: film.film_name.clone(),
-                label: RowLabel::film_video(film),
+                label: RowLabel::film_video(film, film_data),
                 status,
             },
             after: None,
@@ -362,4 +392,22 @@ pub(crate) fn get_add_tree_item_for_tv_show(state: &MediaState, id: String, pare
 
 pub fn get_tmdb_key_event() -> UiEvent {
     UiEvent::RecalledConfirmedTmdbApiKey
+}
+/// Runtime in whole seconds of a media file, via ffprobe.
+pub(crate) fn probe_runtime_secs(path: &std::path::Path) -> Option<u64> {
+    crate::framematch::probe_duration_secs(path).filter(|d| *d > 0.0).map(|d| d.round() as u64)
+}
+
+/// Probes many files at once; ffprobe is cheap but a library can hold hundreds of files.
+fn probe_runtimes(paths: &[std::path::PathBuf]) -> Vec<Option<u64>> {
+    let mut out = vec![None; paths.len()];
+    let chunk = paths.len().div_ceil(8).max(1);
+    std::thread::scope(|s| {
+        for (ps, os) in paths.chunks(chunk).zip(out.chunks_mut(chunk)) {
+            s.spawn(move || {
+                for (p, o) in ps.iter().zip(os.iter_mut()) { *o = probe_runtime_secs(p); }
+            });
+        }
+    });
+    out
 }

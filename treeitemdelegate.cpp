@@ -12,7 +12,18 @@ bool statusHasFile(const QString &status) {
     return status == "OnDisk" || status == "Confirmed";
 }
 
-QVariantMap resolvedEdition(const QModelIndex &index) {
+QModelIndex effective(const QModelIndex &index) {
+    if (!index.data(Folded).toBool()) return index;
+    const QAbstractItemModel *model = index.model();
+    for (int i = 0; i < model->rowCount(index); ++i) {
+        const QModelIndex child = model->index(i, 0, index);
+        if (child.data(Primary).toString().isEmpty()) return child;
+    }
+    return index;
+}
+
+QVariantMap resolvedEdition(const QModelIndex &rawIndex) {
+    const QModelIndex index = effective(rawIndex);
     const QVariantList list = index.data(Editions).toList();
     if (list.isEmpty()) return {};
     const QString active = index.data(ActiveId).toString();
@@ -25,12 +36,14 @@ QVariantMap resolvedEdition(const QModelIndex &index) {
     return list.first().toMap();
 }
 
-QString itemId(const QModelIndex &index) {
+QString itemId(const QModelIndex &rawIndex) {
+    const QModelIndex index = effective(rawIndex);
     const QVariantMap e = resolvedEdition(index);
     return e.isEmpty() ? index.data(Qt::UserRole).toString() : e["id"].toString();
 }
 
-QString itemStatus(const QModelIndex &index) {
+QString itemStatus(const QModelIndex &rawIndex) {
+    const QModelIndex index = effective(rawIndex);
     const QVariantMap e = resolvedEdition(index);
     return e.isEmpty() ? index.data(Status).toString() : e["status"].toString();
 }
@@ -86,8 +99,9 @@ QVariantMap editionFor(const QModelIndex &index, const QString &format) {
 TreeItemDelegate::TreeItemDelegate(bool dimIdle, QObject *parent)
     : QStyledItemDelegate(parent), _dimIdle(dimIdle) {}
 
-QSize TreeItemDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const {
-    QSize base = QStyledItemDelegate::sizeHint(option, index);
+QSize TreeItemDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelIndex &rawIndex) const {
+    const QModelIndex index = TreeRole::effective(rawIndex);
+    QSize base = QStyledItemDelegate::sizeHint(option, rawIndex);
     if (!index.data(TreeRole::Title).isValid()) {
         // Parent row (a show, film or disk).
         return QSize(base.width(), QFontMetrics(scaled(option.font, 1.15, true)).height() + 10);
@@ -95,13 +109,15 @@ QSize TreeItemDelegate::sizeHint(const QStyleOptionViewItem &option, const QMode
     int h = titleHeight(option.font) + 10;
     if (!index.data(TreeRole::Tag).toString().isEmpty()
         || index.data(TreeRole::ShowFormats).toBool()
+        || !index.data(TreeRole::Year).toString().isEmpty()
         || !index.data(TreeRole::Note).toString().isEmpty()) {
         h += QFontMetrics(scaled(option.font, 0.85)).height() + 2;
     }
     return QSize(base.width(), h);
 }
 
-bool TreeItemDelegate::editorEvent(QEvent *event, QAbstractItemModel *model, const QStyleOptionViewItem &option, const QModelIndex &index) {
+bool TreeItemDelegate::editorEvent(QEvent *event, QAbstractItemModel *model, const QStyleOptionViewItem &option, const QModelIndex &rawIndex) {
+    const QModelIndex index = TreeRole::effective(rawIndex);
     if (event->type() == QEvent::MouseButtonRelease && index.data(TreeRole::ShowFormats).toBool()) {
         auto *me = static_cast<QMouseEvent *>(event);
         if (me->button() == Qt::LeftButton) {
@@ -113,18 +129,21 @@ bool TreeItemDelegate::editorEvent(QEvent *event, QAbstractItemModel *model, con
                 // Selection handlers key off the row's target, so re-fire them.
                 if (auto *view = qobject_cast<QTreeView *>(const_cast<QWidget *>(option.widget))) {
                     view->selectionModel()->clearSelection();
-                    view->setCurrentIndex(index);
+                    view->setCurrentIndex(rawIndex);
                 }
                 return true;
             }
         }
     }
-    return QStyledItemDelegate::editorEvent(event, model, option, index);
+    return QStyledItemDelegate::editorEvent(event, model, option, rawIndex);
 }
 
-void TreeItemDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const {
+void TreeItemDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &rawIndex) const {
+    // A folded film paints as the feature presentation it stands for, under the film's name.
+    const bool folded = rawIndex.data(TreeRole::Folded).toBool();
+    const QModelIndex index = TreeRole::effective(rawIndex);
     QStyleOptionViewItem opt(option);
-    initStyleOption(&opt, index);
+    initStyleOption(&opt, rawIndex);
     const bool selected = opt.state & QStyle::State_Selected;
     const QPalette &pal = opt.palette;
     const QColor textColor = pal.color(selected ? QPalette::HighlightedText : QPalette::Text);
@@ -151,7 +170,7 @@ void TreeItemDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
     const QVariantList editions = index.data(TreeRole::Editions).toList();
     const QVariantMap active = TreeRole::resolvedEdition(index);
     const QString status = TreeRole::itemStatus(index);
-    const QString title = index.data(TreeRole::Title).toString();
+    const QString title = folded ? displayText : index.data(TreeRole::Title).toString();
     const QString tag = index.data(TreeRole::Tag).toString();
     const QString note = index.data(TreeRole::Note).toString();
     const bool showFormats = index.data(TreeRole::ShowFormats).toBool();
@@ -180,6 +199,20 @@ void TreeItemDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
         const int w = QFontMetrics(painter->font()).horizontalAdvance(QStringLiteral("✓"));
         painter->drawText(QRect(right - w, r.top(), w, tfm.height()), Qt::AlignVCenter | Qt::AlignRight, QStringLiteral("✓"));
         right -= w + 8;
+    }
+    const int runtimeSecs = index.data(TreeRole::Runtime).toInt();
+    if (runtimeSecs > 0 && !showFormats) {
+        // Right-aligned, so odd lengths (extras, double episodes) stand out at a glance.
+        const QString rt = QStringLiteral("%1:%2:%3").arg(runtimeSecs / 3600)
+            .arg(runtimeSecs / 60 % 60, 2, 10, QChar('0')).arg(runtimeSecs % 60, 2, 10, QChar('0'));
+        const QFont rtFont = scaled(opt.font, 1.0, true);
+        painter->setFont(rtFont);
+        QColor c = textColor;
+        c.setAlpha(200);
+        painter->setPen(c);
+        const int w = QFontMetrics(rtFont).horizontalAdvance(rt);
+        painter->drawText(QRect(right - w, r.top(), w, tfm.height()), Qt::AlignVCenter | Qt::AlignRight, rt);
+        right -= w + 10;
     }
     painter->setFont(titleFont);
     painter->setPen(titleColor);
@@ -223,12 +256,25 @@ void TreeItemDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
             painter->setFont(subFont);
         }
     }
-    if (!tag.isEmpty()) {
+    // "S01E02 · 45m" for episodes, "2007 · 1h 52m" for films; gives way to the badges.
+    QStringList details;
+    if (!tag.isEmpty()) details << tag;
+    const QString year = index.data(TreeRole::Year).toString();
+    if (!year.isEmpty()) details << year;
+    if (runtimeSecs > 0 && showFormats) {
+        const int mins = (runtimeSecs + 30) / 60;
+        details << (mins >= 60 ? QStringLiteral("%1h %2m").arg(mins / 60).arg(mins % 60) : QStringLiteral("%1m").arg(mins));
+    }
+    if (!details.isEmpty()) {
         QColor c = textColor; c.setAlpha(190);
         painter->setPen(c);
-        const int w = sfm.horizontalAdvance(tag);
-        painter->drawText(QRect(x, y, w, sfm.height()), Qt::AlignVCenter | Qt::AlignLeft, tag);
-        x += w + 10;
+        const int avail = textRight - x;
+        if (avail > 0) {
+            const QString detail = sfm.elidedText(details.join(QStringLiteral(" · ")), Qt::ElideRight, avail);
+            const int w = sfm.horizontalAdvance(detail);
+            painter->drawText(QRect(x, y, w, sfm.height()), Qt::AlignVCenter | Qt::AlignLeft, detail);
+            x += w + 10;
+        }
     }
     if (!note.isEmpty()) {
         QColor c = textColor; c.setAlpha(170);

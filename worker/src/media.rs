@@ -91,7 +91,7 @@ impl MediaState {
             None
         };
 
-        let hashes_dir = config_dir.join("still_hashes_v5");
+        let hashes_dir = config_dir.join("still_hashes_v6");
         std::fs::create_dir_all(&hashes_dir).ok();
 
         let stills_dir = config_dir.join("stills");
@@ -912,6 +912,23 @@ impl MediaState {
         // Remove from memory
         self.films.borrow_mut().retain(|f| f.id != *film_id);
         self.film_videos.borrow_mut().retain(|v| v.film_id != *film_id);
+    }
+
+    /// Drops every video of the film except its feature presentations, from memory and from
+    /// the cached TMDB videos list, so they don't come back when the library is rebuilt.
+    pub fn delete_film_special_features(&self, film_id: &FilmId) {
+        let videos_file = self.config_dir.join("films").join(format!("{}-videos.json", film_id.0));
+        if let Ok(bytes) = std::fs::read(&videos_file) {
+            if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(results) = json.get_mut("results").and_then(|r| r.as_array_mut()) {
+                    results.clear();
+                    if let Ok(trimmed) = serde_json::to_vec(&json) {
+                        let _ = std::fs::write(&videos_file, trimmed);
+                    }
+                }
+            }
+        }
+        self.film_videos.borrow_mut().retain(|v| v.film_id != *film_id || v.ty == "FeaturePresentation");
     }
 
     pub fn delete_film_video(&self, video_id: &FilmVideoId) {

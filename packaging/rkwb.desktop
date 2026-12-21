@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RK Workbench
+Exec=rkwb
+Icon=rkwb
+Categories=AudioVideo;Video;
+Terminal=false

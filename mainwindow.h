@@ -43,6 +43,7 @@ public:
 	void _addTreeItem(std::string tree, std::string id, std::string parentId, std::string parentText, const nlohmann::json &item);
 	void _removeTreeItemById(std::string tree, std::string id);
 	void _updateTreeItem(std::string tree, std::string id, std::string status);
+	void _refreshFilmFold(QTreeView *tree, QStandardItemModel *model, QStandardItem *film);
 	void _detachEdition(QTreeView *tree, QStandardItemModel *model, QStandardItem *item);
 	void _selectTreeItem(std::string tree, std::string id);
 	void _changeGarbageSize(std::uint64_t size);
@@ -170,6 +171,7 @@ extern "C" {
 	void delete_tv_season(const char* show_id, size_t season_number);
 	void delete_film(const char* film_id);
 	void delete_film_video(const char* video_id);
+	void delete_film_special_features(const char* film_id);
 	void map_tv_episode(const char* from, const char* to);
 	void map_film_video(const char* from, const char* to);
 	void confirm_tv_episode_plays(const char* id);
@@ -180,6 +182,7 @@ extern "C" {
 	char* get_combine_next_series_key(const char* id);
 	void unidentify_film_video(const char* id);
  void match_scan(const char* id, const char* command);
+ void bulk_match_scan(const char* folder, const char* command);
 	void fetch_tmdb_still(const char* id, bool is_tv);
 	void fetch_mkv_info(const char* path);
 	void reencode_tv_episode(const char* id, const char* command, bool mkvmerge_enabled, const char* mkvmerge_command);

@@ -16,9 +16,14 @@ namespace TreeRole {
         Primary,                    // QString: on a hidden edition row, the ID of the row that stands for the group
         Editions,                   // QVariantList of {format, id, status} maps, on the visible (primary) row
         Category,                   // QString: "Films" / "TvShows" on the two root rows of the identified tree
+        Runtime,                    // int: playing time in seconds; absent / 0 = unknown
         ActiveId,                   // QString: edition the user picked by clicking a badge; empty = automatic
+        Year,                       // QString: a film's release year, for the sub-line
+        Folded,                     // bool: a film whose only visible video is its feature presentation; the film row stands for that video
     };
 
+    // For a folded film, the (hidden) feature presentation row it stands for; otherwise `index`.
+    QModelIndex effective(const QModelIndex &index);
     // The edition a merged row currently stands for: {format, id, status}. Empty
     // for rows that aren't merged groups.
     QVariantMap resolvedEdition(const QModelIndex &index);

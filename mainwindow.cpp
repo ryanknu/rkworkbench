@@ -20,6 +20,9 @@
 #include <QHeaderView>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <QTableWidget>
 #include <QDateTime>
 #include <fstream>
 #include <string>
@@ -99,6 +102,7 @@ void setMouseTrackingRecursive(QWidget *parent, bool enable) {
 // Rows are therefore: category (depth 0), show / film (1), episode / video (2).
 static bool isCategory(const QModelIndex &i) { return i.isValid() && !i.parent().isValid(); }
 static bool isLeaf(const QModelIndex &i) { return i.isValid() && i.parent().isValid() && i.parent().parent().isValid(); }
+static bool isFolded(const QModelIndex &i) { return i.isValid() && i.data(TreeRole::Folded).toBool(); }
 static bool isTvIndex(QModelIndex i) {
     while (i.parent().isValid()) i = i.parent();
     return i.data(TreeRole::Category).toString() == "TvShows";
@@ -113,7 +117,7 @@ static QString humanSize(quint64 bytes) {
 }
 
 void MainWindow::_updateInventorySummary() {
-    if (!_inventoryTable || !_inventorySummary) return;
+    if (!_inventoryTable || !_inventorySummary || !_inventoryDialog) return;
     quint64 total = 0, collectable = 0;
     int collectableCount = 0;
     for (int r = 0; r < _inventoryTable->rowCount(); ++r) {
@@ -121,6 +125,10 @@ void MainWindow::_updateInventorySummary() {
         quint64 size = sizeItem->data(Qt::UserRole + 1).toULongLong();
         total += size;
         if (sizeItem->data(Qt::UserRole + 2).toBool()) { collectable += size; ++collectableCount; }
+    }
+    if (auto *btn = _inventoryDialog->findChild<QPushButton *>("collectGarbageBtn")) {
+        btn->setEnabled(collectableCount > 0);
+        btn->setText(QString("Collect Garbage (%1)").arg(humanSize(collectable)));
     }
     _inventorySummary->setText(QString("%1 files, %2 total. Garbage collection would remove %3 of them (%4).")
         .arg(_inventoryTable->rowCount()).arg(humanSize(total)).arg(collectableCount).arg(humanSize(collectable)));
@@ -157,13 +165,21 @@ void MainWindow::_showFileInventory(const nlohmann::json &entries) {
         auto *buttons = new QHBoxLayout();
         auto *deleteBtn = new QPushButton("Delete Selected...", dlg);
         deleteBtn->setEnabled(false);
+        auto *collectBtn = new QPushButton("Collect Garbage", dlg);
+        collectBtn->setObjectName("collectGarbageBtn");
+        collectBtn->setEnabled(false);
         auto *closeBtn = new QPushButton("Close", dlg);
         buttons->addWidget(deleteBtn);
+        buttons->addWidget(collectBtn);
         buttons->addStretch();
         buttons->addWidget(closeBtn);
         layout->addLayout(buttons);
 
         connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::close);
+        connect(collectBtn, &QPushButton::clicked, dlg, [this]() {
+            collect_garbage();
+            file_inventory(); // queued after the collection, so the list refreshes
+        });
         connect(table, &QTableWidget::itemSelectionChanged, dlg, [table, deleteBtn]() {
             deleteBtn->setEnabled(!table->selectionModel()->selectedRows().isEmpty());
         });
@@ -245,6 +261,7 @@ void MainWindow::_addTreeItem(std::string treeName, std::string id, std::string 
         if (container->child(i)->text() == q(parentText)) items.append(container->child(i));
     }
     QStandardItem* parent;
+    bool newParent = items.empty();
     if (items.empty()) {
         parent = new QStandardItem(parentText.data());
         parent->setSelectable(true);
@@ -277,6 +294,10 @@ void MainWindow::_addTreeItem(std::string treeName, std::string id, std::string 
     row->setData(optString("format"), TreeRole::Format);
     row->setData(item["show_formats"].get<bool>(), TreeRole::ShowFormats);
     row->setData(q(item["status"].get<std::string>()), TreeRole::Status);
+    if (item.contains("runtime_secs") && item["runtime_secs"].is_number()) {
+        row->setData(item["runtime_secs"].get<int>(), TreeRole::Runtime);
+    }
+    row->setData(optString("year"), TreeRole::Year);
 
     // Editions of one thing (a film's DVD / BD / 4K, an episode's) share a group and show as
     // a single line: the first to arrive is visible, later ones stay in the model, hidden.
@@ -304,7 +325,33 @@ void MainWindow::_addTreeItem(std::string treeName, std::string id, std::string 
         if (!group.isEmpty()) row->setData(QVariantList{ entry }, TreeRole::Editions);
         parent->appendRow(row);
     }
-    tree->expandAll();
+    if (treeName == "Films") _refreshFilmFold(tree, model, parent);
+    // Only a newly created parent opens; ones the user collapsed stay as they are.
+    if (newParent) tree->setExpanded(model->indexFromItem(parent), true);
+}
+
+// A film whose only visible video is its feature presentation (no extras) is shown as a
+// single row under Films, named for the film. The video row stays in the model, hidden,
+// so nothing about the data or the files changes.
+void MainWindow::_refreshFilmFold(QTreeView *tree, QStandardItemModel *model, QStandardItem *film) {
+    if (!film || !film->parent() || film->parent()->parent()) return; // films only
+    if (film->parent()->data(TreeRole::Category).toString() != "Films") return;
+    QStandardItem *only = nullptr;
+    int visible = 0;
+    for (int i = 0; i < film->rowCount(); ++i) {
+        auto child = film->child(i);
+        if (!child->data(TreeRole::Primary).toString().isEmpty()) continue;
+        ++visible;
+        only = child;
+    }
+    bool fold = visible == 1 && !only->data(TreeRole::Group).toString().isEmpty();
+    film->setData(fold, TreeRole::Folded);
+    auto filmIndex = model->indexFromItem(film);
+    for (int i = 0; i < film->rowCount(); ++i) {
+        auto child = film->child(i);
+        if (!child->data(TreeRole::Primary).toString().isEmpty()) continue;
+        tree->setRowHidden(i, filmIndex, fold);
+    }
 }
 
 void MainWindow::_removeTreeItemById(std::string treeName, std::string id) {
@@ -322,6 +369,7 @@ void MainWindow::_removeTreeItemById(std::string treeName, std::string id) {
         }
         _detachEdition(tree, model, item);
         parentItem->removeRow(item->row());
+        if (treeName == "Films") _refreshFilmFold(tree, model, parentItem);
         // A show or film with nothing left goes too, but never the Films / TV Shows roots.
         if (parentItem->rowCount() == 0 && parentItem->parent()) {
             parentItem->parent()->removeRow(parentItem->row());
@@ -414,6 +462,8 @@ void MainWindow::_selectTreeItem(std::string treeName, std::string id) {
                 index = found.first();
             }
         }
+        // A folded film's video is hidden; select the film row standing in for it.
+        if (index.parent().isValid() && isFolded(index.parent())) index = index.parent();
         tree->selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         tree->setCurrentIndex(index);
         tree->scrollTo(index);
@@ -425,8 +475,7 @@ void MainWindow::_selectTreeItem(std::string treeName, std::string id) {
 
 void MainWindow::_changeGarbageSize(std::uint64_t size) {
     double gb = static_cast<double>(size) / (1024.0 * 1024.0 * 1024.0);
-    ui->gcBtn->setText(q(std::format("Collect\nGarbage\n({:.1f}G)", gb)));
-    ui->gcBtn->setDisabled(size < 1);
+    ui->fileInventoryBtn->setText(q(std::format("File\nInventory\n({:.1f}G garbage)", gb)));
 }
 
 void MainWindow::_clearTrees() {
@@ -508,7 +557,7 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
         auto row = ui->cutSegmentsTable->currentRow();
         if (row < 0) return;
         auto selected = ui->identifiedTree->currentIndex();
-        if (!isLeaf(selected)) return;
+        if (!isLeaf(selected) && !(isFolded(selected) && !isTvIndex(selected))) return;
         auto isTv = isTvIndex(selected);
         auto to = _getIdForSelectedItemInTree(ui->identifiedTree);
         if (to.empty()) return;
@@ -871,8 +920,11 @@ MainWindow::MainWindow(QWidget *parent)
         QAction * deleteAction = menu.addAction(q("Delete Title"));
         QAction * unDeleteAction = menu.addAction(q("Undelete Title"));
         QAction * matchScanAction = nullptr;
+        QAction * matchFolderAction = nullptr;
         if (index.parent().isValid()) {
             matchScanAction = menu.addAction(q("Match Scan"));
+        } else {
+            matchFolderAction = menu.addAction(q("Match Scan Folder"));
         }
 
         connect(deleteAction, &QAction::triggered, [&]() {
@@ -894,6 +946,15 @@ MainWindow::MainWindow(QWidget *parent)
                 auto titleId = _getIdForSelectedItemInTree(ui->disksTree);
                 auto command = _encodeCommand.toStdString();
                 match_scan(titleId.c_str(), command.c_str());
+            });
+        }
+
+        if (matchFolderAction) {
+            // A folder row's text is the folder (collection) name.
+            auto folder = index.data(Qt::DisplayRole).toString().toStdString();
+            connect(matchFolderAction, &QAction::triggered, [this, folder]() {
+                auto command = _encodeCommand.toStdString();
+                bulk_match_scan(folder.c_str(), command.c_str());
             });
         }
 
@@ -1128,11 +1189,13 @@ MainWindow::MainWindow(QWidget *parent)
         auto id = TreeRole::itemId(index).toStdString();
         qDebug() << "id from UserRole:" << q(id);
 
+        // A folded film is both the film and its feature presentation.
+        const bool folded = isFolded(index);
         std::string filmId;
         if (isLeaf(index)) {
             filmId = index.parent().data(Qt::UserRole).toString().toStdString();
         } else {
-            filmId = id;
+            filmId = folded ? index.data(Qt::UserRole).toString().toStdString() : id;
         }
 
         if (filmId.empty()) return;
@@ -1173,15 +1236,19 @@ MainWindow::MainWindow(QWidget *parent)
         QAction * confirmFilmAction = menu.addAction(q("Confirm Plays (Film)"));
 
         std::string filmVideoId;
-        if (isLeaf(index)) {
+        if (isLeaf(index) || folded) {
             filmVideoId = id;
         }
 
         if (filmVideoId.empty()) {
             auto deleteMenu = menu.addMenu(q("Remove Metadata"));
             auto deleteFilmAction = deleteMenu->addAction(q("Remove Film"));
+            auto deleteExtrasAction = deleteMenu->addAction(q("Remove special features"));
             connect(deleteFilmAction, &QAction::triggered, [filmId]() {
                 delete_film(filmId.c_str());
+            });
+            connect(deleteExtrasAction, &QAction::triggered, [filmId]() {
+                delete_film_special_features(filmId.c_str());
             });
         }
 
@@ -1204,6 +1271,13 @@ MainWindow::MainWindow(QWidget *parent)
             connect(deleteFilmAction, &QAction::triggered, [filmId]() {
                 delete_film(filmId.c_str());
             });
+
+            if (!folded) {
+                auto deleteExtrasAction = deleteMenu->addAction(q("Remove special features"));
+                connect(deleteExtrasAction, &QAction::triggered, [filmId]() {
+                    delete_film_special_features(filmId.c_str());
+                });
+            }
 
             connect(deleteVideoAction, &QAction::triggered, [filmVideoId]() {
                 delete_film_video(filmVideoId.c_str());
@@ -1243,12 +1317,12 @@ MainWindow::MainWindow(QWidget *parent)
             this->_updateRsyncStatus();
         });
 
-        connect(createPortableAction, &QAction::triggered, [this, index]() {
+        connect(createPortableAction, &QAction::triggered, [this, index, folded]() {
             auto* model = dynamic_cast<QStandardItemModel *>(ui->identifiedTree->model());
             QModelIndex filmIndex = isLeaf(index) ? index.parent() : index;
             std::string uploadFilmId = model->data(filmIndex, Qt::UserRole).toString().toStdString();
             int rows = model->rowCount(filmIndex);
-            if (isLeaf(index)) {
+            if (isLeaf(index) || folded) {
                 std::string videoId = TreeRole::itemId(index).toStdString();
                 if (!videoId.empty()) {
                     portable_encode(videoId.c_str());
@@ -1350,7 +1424,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(ui->identifyBtn, &QPushButton::clicked, [&]() {
         // What the file is being identified as comes from the selected identified item.
         auto selected = ui->identifiedTree->currentIndex();
-        if (!isLeaf(selected)) return;
+        if (!isLeaf(selected) && !(isFolded(selected) && !isTvIndex(selected))) return;
 
         auto to = _getIdForSelectedItemInTree(ui->identifiedTree);
         auto from = _getIdForSelectedItemInTree(ui->disksTree);
@@ -1359,10 +1433,6 @@ MainWindow::MainWindow(QWidget *parent)
             map_tv_episode(from.c_str(), to.c_str());
         else
             map_film_video(from.c_str(), to.c_str());
-    });
-
-    connect(ui->gcBtn, &QPushButton::clicked, [&]() {
-        collect_garbage();
     });
 
     connect(ui->copyUsbBtn, &QPushButton::clicked, [&]() {
@@ -2127,6 +2197,12 @@ void MainWindow::processMessage(std::string message) {
                 ffmpegActiveCount++;
                 _updateFfmpegStatus();
             }
+            if (req.contains("BulkMatchScan")) {
+                auto folder = req["BulkMatchScan"].is_array() ? req["BulkMatchScan"][0].get<std::string>() : req["BulkMatchScan"].get<std::string>();
+                currentEncodingFile = folder;
+                ffmpegActiveCount++;
+                _updateFfmpegStatus();
+            }
             if (req == "PerformStitch") {
                 currentEncodingFile = "Stitch Operation";
                 ffmpegQueueCount = std::max(0, ffmpegQueueCount - 1);
@@ -2229,7 +2305,7 @@ void MainWindow::processMessage(std::string message) {
     try {
         if (m.contains("CommandCompleted")) {
             auto req = m["CommandCompleted"];
-            if (req.contains("ReencodeRequest") || req.contains("ReencodeFilmRequest") || req.contains("MatchScan") || req == "PerformStitch" || req.contains("PortableEncodeRequest") || req.contains("ProcessCuts")) {
+            if (req.contains("ReencodeRequest") || req.contains("ReencodeFilmRequest") || req.contains("MatchScan") || req.contains("BulkMatchScan") || req == "PerformStitch" || req.contains("PortableEncodeRequest") || req.contains("ProcessCuts")) {
                 ffmpegActiveCount = std::max(0, ffmpegActiveCount - 1);
                 bool encodeFailed = lastFfmpegOutput.starts_with("Error:");
                 if (ffmpegActiveCount == 0) {
@@ -2294,37 +2370,102 @@ void MainWindow::processMessage(std::string message) {
     } catch (...) {}
 
     try {
-        if (m.contains("MatchResults")) {
-            auto treeName = m["MatchResults"]["tree"].get<std::string>();
-            auto results = m["MatchResults"]["results"];
+        if (m.contains("BulkMatchResults")) {
+            auto matches = m["BulkMatchResults"]["matches"];
+            auto unmatched = m["BulkMatchResults"]["unmatched"];
 
-            auto tree = ui->identifiedTree;
-            auto* model = dynamic_cast<QStandardItemModel *>(tree->model());
-            auto* root = model->item(treeName == "Films" ? 0 : 1);
-            auto rootIndex = model->indexFromItem(root);
-            for (int i = 0; i < root->rowCount(); ++i) {
-                auto parentItem = root->child(i);
-                bool parentVisible = false;
-                for (int j = 0; j < parentItem->rowCount(); ++j) {
-                    auto childItem = parentItem->child(j);
-                    if (!childItem->data(TreeRole::Primary).toString().isEmpty()) continue; // hidden edition
-                    std::string id = childItem->data(Qt::UserRole).toString().toStdString();
+            // Names of files with no confident match, trimmed so a big folder stays readable.
+            QStringList missed;
+            for (const auto &name : unmatched) missed << q(name.get<std::string>());
+            QString missedText;
+            if (!missed.isEmpty()) {
+                const int shown = 12;
+                missedText = QString("No match for %1 file(s):\n%2").arg(missed.size())
+                    .arg(missed.mid(0, shown).join("\n"));
+                if (missed.size() > shown) missedText += QString("\n…and %1 more").arg(missed.size() - shown);
+            }
 
-                    if (results.contains(id)) {
-                        auto result = results[id];
-                        uint32_t diff = result["diff"].get<uint32_t>();
-                        uint64_t ts = result["position_ms"].get<uint64_t>();
+            if (matches.empty()) {
+                QMessageBox::information(this, "Match Scan Folder", missedText.isEmpty() ? QString("No matches") : missedText);
+            } else {
+                QDialog dlg(this);
+                dlg.setWindowTitle("Match Scan Folder");
+                dlg.resize(1280, 640);
+                auto layout = new QVBoxLayout(&dlg);
+                layout->addWidget(new QLabel(QString("Matched %1 file(s). Each row shows the frame found in the file next to the episode's reference still. Checked files will be renamed to their episode.").arg(matches.size())));
 
-                        childItem->setData(q(std::format("diff {} @ {}ms", diff, ts)), TreeRole::Note);
-                        tree->setRowHidden(j, model->indexFromItem(parentItem), false);
-                        parentVisible = true;
-                    } else {
-                        // Keep hidden if no result (usually means no still image available)
-                        childItem->setData(QString(), TreeRole::Note);
-                        tree->setRowHidden(j, model->indexFromItem(parentItem), true);
+                // Columns: file | video frame | reference still | episode | new name
+                auto table = new QTableWidget((int)matches.size(), 5, &dlg);
+                table->setHorizontalHeaderLabels({"File", "Video frame", "Reference still", "Episode", "New name"});
+                table->setIconSize(QSize(192, 108));
+                table->verticalHeader()->hide();
+                table->verticalHeader()->setDefaultSectionSize(116);
+                table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+                table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+                table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
+                table->setColumnWidth(1, 204);
+                table->setColumnWidth(2, 204);
+                table->setSelectionMode(QAbstractItemView::NoSelection);
+                table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+                table->setWordWrap(true);
+
+                auto pictureItem = [](const json &path) {
+                    auto item = new QTableWidgetItem();
+                    item->setFlags(Qt::ItemIsEnabled);
+                    if (!path.is_null()) {
+                        QPixmap pixmap(q(path.get<std::string>()));
+                        if (!pixmap.isNull()) item->setIcon(QIcon(pixmap));
+                    }
+                    return item;
+                };
+
+                int row = 0;
+                for (const auto &match : matches) {
+                    auto file = new QTableWidgetItem(q(match["file_name"].get<std::string>()));
+                    file->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+                    file->setCheckState(Qt::Checked);
+                    file->setData(Qt::UserRole, q(match["title_id"].get<std::string>()));
+                    file->setData(Qt::UserRole + 1, q(match["episode_id"].get<std::string>()));
+                    table->setItem(row, 0, file);
+                    table->setItem(row, 1, pictureItem(match["frame_path"]));
+                    table->setItem(row, 2, pictureItem(match["still_path"]));
+                    table->setItem(row, 3, new QTableWidgetItem(q(match["episode"].get<std::string>())));
+                    table->setItem(row, 4, new QTableWidgetItem(q(match["new_name"].get<std::string>())));
+                    ++row;
+                }
+                layout->addWidget(table, 1);
+
+                if (!missedText.isEmpty()) {
+                    auto missedLabel = new QLabel(missedText);
+                    missedLabel->setWordWrap(true);
+                    layout->addWidget(missedLabel);
+                }
+
+                auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+                auto renameBtn = buttons->button(QDialogButtonBox::Ok);
+                auto updateRenameBtn = [table, renameBtn]() {
+                    int checked = 0;
+                    for (int r = 0; r < table->rowCount(); ++r) {
+                        if (table->item(r, 0)->checkState() == Qt::Checked) ++checked;
+                    }
+                    renameBtn->setText(QString("Rename %1 file(s)").arg(checked));
+                    renameBtn->setEnabled(checked > 0);
+                };
+                connect(table, &QTableWidget::itemChanged, &dlg, updateRenameBtn);
+                updateRenameBtn();
+                connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+                connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+                layout->addWidget(buttons);
+
+                if (dlg.exec() == QDialog::Accepted) {
+                    for (int r = 0; r < table->rowCount(); ++r) {
+                        auto item = table->item(r, 0);
+                        if (item->checkState() != Qt::Checked) continue;
+                        auto titleId = item->data(Qt::UserRole).toString().toStdString();
+                        auto episodeId = item->data(Qt::UserRole + 1).toString().toStdString();
+                        map_tv_episode(titleId.c_str(), episodeId.c_str());
                     }
                 }
-                tree->setRowHidden(i, rootIndex, !parentVisible);
             }
         }
     } catch (...) {}

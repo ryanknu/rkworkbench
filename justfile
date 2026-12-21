@@ -24,3 +24,26 @@ install:
         just build; \
     fi; \
     cp {{EXE}} {{LOCAL_PATH}}
+
+TOOLS_DIR := ".appimage-tools"
+APPDIR := "build/AppDir"
+
+# Build an AppImage (downloads linuxdeploy + Qt plugin on first use)
+appimage: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p {{TOOLS_DIR}}
+    base=https://github.com/linuxdeploy
+    [ -x {{TOOLS_DIR}}/linuxdeploy ] || { curl -L -o {{TOOLS_DIR}}/linuxdeploy $base/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage; chmod +x {{TOOLS_DIR}}/linuxdeploy; }
+    [ -x {{TOOLS_DIR}}/linuxdeploy-plugin-qt ] || { curl -L -o {{TOOLS_DIR}}/linuxdeploy-plugin-qt $base/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage; chmod +x {{TOOLS_DIR}}/linuxdeploy-plugin-qt; }
+    rm -rf {{APPDIR}}
+    export PATH="$PWD/{{TOOLS_DIR}}:$PATH"
+    export APPIMAGE_EXTRACT_AND_RUN=1
+    export QMAKE="$(command -v qmake6 || command -v qmake)"
+    export EXTRA_QT_PLUGINS="multimedia;platforms;wayland-shell-integration;wayland-graphics-integration-client"
+    export LDAI_OUTPUT="{{EXE}}-x86_64.AppImage"
+    linuxdeploy --appdir {{APPDIR}} \
+        --executable {{EXE}} \
+        --desktop-file packaging/rkwb.desktop \
+        --icon-file packaging/rkwb.svg \
+        --plugin qt --output appimage

@@ -1,6 +1,6 @@
 use crate::media::{format_episode_range, MappableMediaId, FileBackedTitleId, Film, FilmId, FilmVideoId, MediaId, TvShow, TvShowEpisode, TvShowId, TvEpisodeId};
 use crate::tmdb::{TmdbItem, TmdbTvShow, TmdbTvShowSeason};
-use crate::ui::{build_files_tree, build_films_tree, build_tv_shows_tree, get_add_tree_item_for_film, get_add_tree_item_for_tv_show, get_garbage_size, get_tmdb_key_event, get_tree_change_action_for_mappable, get_tree_change_action_for_mapping_file, MatchResult, Tree, TreeItem, TreeItemChange::Update, ItemStatus, RowLabel, UiEvent, MediaMetadata, MkvTrack, CutSegmentInfo, InventoryEntry};
+use crate::ui::{build_files_tree, build_films_tree, build_tv_shows_tree, get_add_tree_item_for_film, get_add_tree_item_for_tv_show, get_garbage_size, get_tmdb_key_event, get_tree_change_action_for_mappable, get_tree_change_action_for_mapping_file, BulkMatch, Tree, TreeItem, TreeItemChange::Update, ItemStatus, RowLabel, UiEvent, MediaMetadata, MkvTrack, CutSegmentInfo, InventoryEntry};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 use std::collections::HashSet;
@@ -8,10 +8,11 @@ use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::thread;
+use rayon::prelude::*;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use rayon::prelude::*;
 use crate::convert::{FilmVideoBuilder, TvShowEpisodeBuilder};
+use crate::framematch;
 
 type MediaState = OnceLock<Mutex<crate::media::MediaState>>;
 
@@ -32,6 +33,7 @@ pub enum IncomingRequest {
     DeleteTvSeason(String, usize),
     DeleteFilm(String),
     DeleteFilmVideo(String),
+    DeleteFilmSpecialFeatures(String),
     DeleteTitle(FileBackedTitleId),
     UndeleteTitle(FileBackedTitleId),
     Unidentify(TvEpisodeId),
@@ -42,6 +44,7 @@ pub enum IncomingRequest {
     CollectGarbage,
     RestoreOriginal(MappableMediaId),
     MatchScan(FileBackedTitleId, String),
+    BulkMatchScan(String, String),
     FetchTmdbStill(MappableMediaId),
     FetchMkvInfo(String),
     CopyFromUsb(bool),
@@ -66,11 +69,15 @@ pub enum IncomingRequest {
 /// because single expressions tend to play nicer with macros.
 macro_rules! unlock_media {
     ($m: expr) => {
+        unlock_media!($m, vec![])
+    };
+    // `$fallback` is what the enclosing function returns if the state isn't there.
+    ($m: expr, $fallback: expr) => {
         match (match $m.get() {
             Some(m) => m.lock(),
             None => {
                 println!("Media state not initialized, aborting request.");
-                return vec![];
+                return $fallback;
             },
         }) {
             Ok(m) => m,
@@ -457,12 +464,19 @@ pub fn lookup_film(media: &MediaState, tmdb_id: String, tmdb_api_key: Option<Str
     media.push_film(&film);
 
     let mut results: Vec<UiEvent> = film.feature_presentation_videos().into_iter()
-        .map(|video| get_add_tree_item_for_film(&media, video.id.0.clone(), film.id.0.to_string(), film.name.clone(), RowLabel::film_video(&video)))
+        .map(|video| get_add_tree_item_for_film(&media, video.id.0.clone(), film.id.0.to_string(), film.name.clone(), RowLabel::film_video(&video, Some(&film))))
         .collect();
 
+    let first_id = film.feature_presentation_videos().first().map(|v| v.id.0.clone());
+
     results.extend(
-        videos.results.into_iter().map(|video| get_add_tree_item_for_film(&media, video.id, film.id.0.to_string(), film.name.clone(), RowLabel { title: video.name, tag: Some(video.r#type), show_formats: false, format: None, group: None }))
+        videos.results.into_iter().map(|video| get_add_tree_item_for_film(&media, video.id, film.id.0.to_string(), film.name.clone(), RowLabel { title: video.name, tag: Some(video.r#type), show_formats: false, format: None, group: None, runtime_secs: None, year: None }))
     );
+
+    // Land the highlight on what was just imported.
+    if let Some(id) = first_id {
+        results.push(UiEvent::SelectTreeItem { tree: Tree::Films, id });
+    }
 
     results
 }
@@ -539,6 +553,12 @@ pub fn lookup_tv(media: &MediaState, tmdb_id: String, tmdb_api_key: Option<Strin
         return vec![UiEvent::ShowError {
             message: format!("TMDB lists no episodes for \"{}\" (ID {}), so there is nothing to add.", show.name, tmdb_id),
         }];
+    }
+
+    // Land the highlight on what was just imported.
+    if let Some(UiEvent::AddTreeItem { item, .. }) = results.first() {
+        let id = item.id.clone();
+        results.push(UiEvent::SelectTreeItem { tree: Tree::TvShows, id });
     }
 
     results
@@ -1016,7 +1036,7 @@ pub fn unidentify_tv_episode(media: &MediaState, id: TvEpisodeId) -> Vec<UiEvent
                     id: title.id.0.clone(),
                     parent_id: None,
                     parent_text: title.collection.clone(),
-                    label: RowLabel::plain(title.file_name.clone()),
+                    label: RowLabel::plain(title.file_name.clone()).with_runtime(crate::ui::probe_runtime_secs(&title.path)),
                     status: if title.marked_for_deletion(&confirmed, &media.media_dir) { ItemStatus::Condemned } else { ItemStatus::Idle },
                 },
                 after: None,
@@ -1647,7 +1667,7 @@ pub fn unidentify_film_video(media: &MediaState, id: FilmVideoId) -> Vec<UiEvent
                     id: title.id.0.clone(),
                     parent_id: None,
                     parent_text: title.collection.clone(),
-                    label: RowLabel::plain(title.file_name.clone()),
+                    label: RowLabel::plain(title.file_name.clone()).with_runtime(crate::ui::probe_runtime_secs(&title.path)),
                     status: if title.marked_for_deletion(&confirmed, &media.media_dir) { ItemStatus::Condemned } else { ItemStatus::Idle },
                 },
                 after: None,
@@ -1915,60 +1935,6 @@ pub fn portable_encode(media: &MediaState, id_str: String, on_progress: impl Fn(
 }
 
 
-fn get_hash_from_url(url: &str) -> Option<Vec<u8>> {
-    let output = std::process::Command::new("ffmpeg")
-        .arg("-i").arg(url)
-        .arg("-vf").arg("scale=32:32:force_original_aspect_ratio=increase,crop=32:32,format=rgb24")
-        .arg("-frames:v").arg("1")
-        .arg("-f").arg("rawvideo")
-        .arg("-")
-        .output().ok()?;
-
-    if output.status.success() && output.stdout.len() >= 3072 {
-        Some(output.stdout[0..3072].to_vec())
-    } else {
-        None
-    }
-}
-
-
-#[derive(Clone, Copy)]
-struct HashStats {
-    mean: f64,
-    std_dev: f64,
-}
-
-fn get_hash_stats(h: &[u8]) -> HashStats {
-    if h.is_empty() { return HashStats { mean: 0.0, std_dev: 0.0 }; }
-    let m = h.iter().map(|&x| x as i32).sum::<i32>() as f64 / h.len() as f64;
-    let v = h.iter().map(|&x| (x as f64 - m).powi(2)).sum::<f64>() / h.len() as f64;
-    HashStats { mean: m, std_dev: v.sqrt() }
-}
-
-
-fn compare_hashes(h1: &[u8], stats1: HashStats, h2: &[u8], stats2: HashStats) -> u32 {
-    if h1.len() != 3072 || h2.len() != 3072 { return u32::MAX; }
-
-    let m1 = stats1.mean;
-    let s1 = stats1.std_dev;
-    let m2 = stats2.mean;
-    let s2 = stats2.std_dev;
-
-    if s1 < 0.1 || s2 < 0.1 {
-        if s1 < 0.1 && s2 < 0.1 { return 0; }
-        return 1000000;
-    }
-
-    let mut diff = 0.0;
-    for i in 0..3072 {
-        let n1 = (h1[i] as f64 - m1) / s1;
-        let n2 = (h2[i] as f64 - m2) / s2;
-        diff += (n1 - n2).abs();
-    }
-
-    (diff * 100.0 / 3.0) as u32
-}
-
 fn parse_dar(s: &str) -> Option<f64> {
     if s == "N/A" || s.is_empty() || s == "0:1" { return None; }
     if let Some((w, h)) = s.split_once(':') {
@@ -1980,34 +1946,6 @@ fn parse_dar(s: &str) -> Option<f64> {
         if v > 0.1 && v < 10.0 { return Some(v); }
     }
     None
-}
-
-fn get_image_aspect_ratio(path_or_url: &str) -> f64 {
-    let output = std::process::Command::new("ffprobe")
-        .arg("-v").arg("error")
-        .arg("-select_streams").arg("v:0")
-        .arg("-show_entries").arg("stream=display_aspect_ratio,width,height")
-        .arg("-of").arg("json")
-        .arg(path_or_url)
-        .output();
-
-    if let Ok(output) = output {
-        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-            if let Some(stream) = json["streams"].as_array().and_then(|a| a.get(0)) {
-                if let Some(dar_str) = stream["display_aspect_ratio"].as_str() {
-                    if let Some(dar) = parse_dar(dar_str) {
-                        return dar;
-                    }
-                }
-                let w = stream["width"].as_f64().unwrap_or(0.0);
-                let h = stream["height"].as_f64().unwrap_or(0.0);
-                if h > 0.0 {
-                    return w / h;
-                }
-            }
-        }
-    }
-    1.77777777
 }
 
 struct VideoInfo {
@@ -2078,6 +2016,181 @@ fn probe_chapters(path: &std::path::Path) -> Vec<u64> {
       .collect()
 }
 
+/// Reference stills for the episodes a file might be, reduced for matching.
+struct StillLibrary {
+    stills: Vec<(TvShowEpisode, framematch::StillImage)>,
+    /// The most common still aspect ratio; the video is also framed against it.
+    still_ar: f64,
+}
+
+/// Loads (downloading and caching as needed) the reference still of each episode.
+fn load_still_library(media: &MediaState, episodes: Vec<TvShowEpisode>, on_progress: &impl Fn(UiEvent)) -> Option<StillLibrary> {
+    let total_episodes = episodes.len();
+    on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Loading {} reference stills...", total_episodes)));
+    let mut stills: Vec<(TvShowEpisode, framematch::StillImage)> = Vec::new();
+    for (idx, ep) in episodes.into_iter().enumerate() {
+        let cached = ep.still_hash.lock().unwrap().clone()
+            .and_then(|b| framematch::StillImage::decode(&b));
+        let still = if let Some(s) = cached {
+            Some(s)
+        } else {
+            let still_path = ep.still_path.as_ref().unwrap();
+            let on_disk = {
+                let m = unlock_media!(media, None);
+                m.get_still_hash(still_path)
+            }.and_then(|b| framematch::StillImage::decode(&b));
+
+            let still = if let Some(s) = on_disk {
+                Some(s)
+            } else {
+                on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Fetching still {}/{} ({})...", idx + 1, total_episodes, ep.series_key())));
+                let url = format!("https://image.tmdb.org/t/p/w500{}", still_path);
+                let loaded = framematch::load_still(&url);
+                if let Some(s) = &loaded {
+                    let m = unlock_media!(media, None);
+                    m.save_still_hash(still_path, &s.encode());
+                }
+                loaded
+            };
+            if let Some(s) = &still {
+                *ep.still_hash.lock().unwrap() = Some(s.encode());
+            }
+            still
+        };
+        if let Some(still) = still {
+            stills.push((ep, still));
+        }
+    }
+
+    if stills.is_empty() {
+        on_progress(UiEvent::FfmpegOutput("Match Scan: Could not load any reference stills".to_owned()));
+        return None;
+    }
+
+    // The most common still aspect ratio (to 2 decimals) is the one the video is also
+    // framed against.
+    let still_ar = {
+        let mut counts: std::collections::HashMap<i64, (usize, f64)> = std::collections::HashMap::new();
+        for (_, s) in &stills {
+            let e = counts.entry((s.ar() * 100.0).round() as i64).or_insert((0, s.ar()));
+            e.0 += 1;
+        }
+        counts.into_values().max_by_key(|(n, _)| *n).map(|(_, ar)| ar).unwrap()
+    };
+    on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Still aspect ratio: {:.2}", still_ar)));
+
+    Some(StillLibrary { stills, still_ar })
+}
+
+/// What scanning one video against a `StillLibrary` found.
+struct TitleScan {
+    /// Per still, in library order: (correlation, seconds from the start of the video).
+    hits: Vec<(f32, f64)>,
+    start_time_ms: u64,
+    /// Stored resolution of the video, which decides its edition (DVD / Blu-ray / 4K).
+    width: u32,
+    height: u32,
+}
+
+/// Finds, for every still in the library, the best matching moment of the video.
+fn scan_title(path: &std::path::Path, library: &StillLibrary, command_str: &str, on_progress: &impl Fn(UiEvent)) -> Option<TitleScan> {
+    let stills = &library.stills;
+    let still_ar = library.still_ar;
+    on_progress(UiEvent::FfmpegOutput("Match Scan: Probing video...".to_owned()));
+    let Some(video_info) = probe_video(&path) else {
+        on_progress(UiEvent::FfmpegOutput("Match Scan: Failed to probe video".to_owned()));
+        return None;
+    };
+    let start_time_ms = video_info.start_time_ms;
+    // Display size with the sample aspect ratio applied (e.g. 720x480 anamorphic -> 640x480).
+    let display_h = (video_info.height as u32).max(2) & !1;
+    let display_w = ((display_h as f64 * video_info.dar / 2.0).round() as u32 * 2).max(2);
+
+    on_progress(UiEvent::FfmpegOutput("Match Scan: Detecting video picture area...".to_owned()));
+    let duration = framematch::probe_duration_secs(&path);
+    let content = framematch::detect_video_content(&path, duration, video_info.dar);
+    let geometry = framematch::VideoGeometry { display_w, display_h, content };
+    on_progress(UiEvent::FfmpegOutput(format!(
+        "Match Scan: Video {}x{} display {}x{} (DAR {:.2}), picture area {:.0}%x{:.0}% = AR {:.2}",
+        video_info.width, video_info.height, display_w, display_h, video_info.dar,
+        content.w * 100.0, content.h * 100.0, geometry.content_ar()
+    )));
+
+    let progress = |m: String| on_progress(UiEvent::FfmpegOutput(m));
+
+    // Per still: (correlation, seconds from the start of the video).
+    let mut hits: Option<Vec<(f32, f64)>> = None;
+
+    // Fast path: decode only keyframes, then refine around the best candidates. Short
+    // files aren't worth it; a full scan of them is already quick.
+    if let Some(d) = duration.filter(|&d| d >= 300.0) {
+        let refs: Vec<&framematch::StillImage> = stills.iter().map(|(_, s)| s).collect();
+        hits = framematch::scan_fast(&path, &geometry, &refs, still_ar, d, &progress);
+        if let Some(h) = &hits {
+            let best = h.iter().map(|x| x.0).fold(f32::MIN, f32::max);
+            if best < framematch::CONFIRM_CORRELATION {
+                progress(format!("Match Scan: Fast scan found no confident match (best correlation {:.2}); scanning every frame...", best));
+                hits = None;
+            }
+        } else {
+            progress("Match Scan: Fast scan unavailable; scanning every frame...".to_owned());
+        }
+    }
+
+    let hits = match hits {
+        Some(h) => h,
+        None => {
+            on_progress(UiEvent::FfmpegOutput("Match Scan: Extracting frames (10fps)...".to_owned()));
+            let mut attempts: Vec<framematch::Decode> = Vec::new();
+            if command_str.contains("nvenc") {
+                let cuvid_decoder = match video_info.codec_name.as_str() {
+                    "h264" => Some("h264_cuvid"),
+                    "hevc" => Some("hevc_cuvid"),
+                    "mpeg2video" => Some("mpeg2_cuvid"),
+                    "mpeg4" => Some("mpeg4_cuvid"),
+                    "vc1" => Some("vc1_cuvid"),
+                    "vp8" => Some("vp8_cuvid"),
+                    "vp9" => Some("vp9_cuvid"),
+                    _ => None,
+                };
+                attempts.push(framematch::Decode::Cuda(cuvid_decoder));
+            }
+            attempts.push(framematch::Decode::Software);
+
+            let mut extracted = None;
+            let attempt_count = attempts.len();
+            for (n, decode) in attempts.into_iter().enumerate() {
+                match framematch::extract_frames(&path, &geometry, Some(still_ar), decode, &progress) {
+                    Ok(r) => { extracted = Some(r); break; }
+                    Err(errors) => {
+                        on_progress(UiEvent::FfmpegOutput("Match Scan: Failed to extract frames".to_owned()));
+                        for line in errors.lines().filter(|l| !l.trim().is_empty()) {
+                            on_progress(UiEvent::FfmpegOutput(format!("ffmpeg: {}", line)));
+                        }
+                        if n + 1 < attempt_count {
+                            on_progress(UiEvent::FfmpegOutput("Match Scan: CUDA extraction failed, retrying with software decoding...".to_owned()));
+                        }
+                    }
+                }
+            }
+            let Some((raw, variants)) = extracted else { return None; };
+
+            on_progress(UiEvent::FfmpegOutput("Match Scan: Analyzing video frames...".to_owned()));
+            let frames = framematch::FrameSet::from_raw(&raw, variants);
+            drop(raw);
+
+            on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Comparing {} frames against {} episodes...", frames.len(), stills.len())));
+            let video_ar = geometry.content_ar();
+            stills.iter().map(|(_, still)| {
+                let best = framematch::best_match(&still.descriptors(video_ar), &frames);
+                (best.score, best.frame as f64 * 0.1)
+            }).collect()
+        }
+    };
+
+    Some(TitleScan { hits, start_time_ms, width: video_info.width as u32, height: video_info.height as u32 })
+}
+
 pub fn match_scan(media: &MediaState, id: FileBackedTitleId, command_str: String, on_progress: impl Fn(UiEvent)) -> Vec<UiEvent> {
     let path = {
         let media = unlock_media!(media);
@@ -2098,216 +2211,243 @@ pub fn match_scan(media: &MediaState, id: FileBackedTitleId, command_str: String
         return vec![];
     }
 
-    on_progress(UiEvent::FfmpegOutput("Match Scan: Probing video...".to_owned()));
-    let video_info = probe_video(&path);
-    let (video_dar, start_time_ms) = if let Some(ref info) = video_info {
-        (info.dar, info.start_time_ms)
-    } else {
-        let dar = get_image_aspect_ratio(&path.to_string_lossy());
-        (dar, 0)
+    let Some(library) = load_still_library(media, episodes_with_stills, &on_progress) else { return vec![]; };
+    let Some(scan) = scan_title(&path, &library, &command_str, &on_progress) else { return vec![]; };
+
+    // Only the single best episode matters: it is selected (and the player seeked to the
+    // matching frame) when the match is confident, and nothing changes otherwise.
+    let best = library.stills.iter().zip(scan.hits)
+        .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
+        .map(|((ep, _), (score, time_secs))| (ep.id.clone(), score, time_secs));
+
+    let no_matches = || vec![UiEvent::ShowError { message: "No matches".to_owned() }];
+
+    let Some((ep_id, score, time_secs)) = best else {
+        on_progress(UiEvent::FfmpegOutput("Match Scan: No match found".to_owned()));
+        return no_matches();
     };
-    on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Video aspect ratio: {:.2}", video_dar)));
 
-    on_progress(UiEvent::FfmpegOutput("Match Scan: Probing stills...".to_owned()));
-    let target_ar = if let Some(ep) = episodes_with_stills.iter().find(|e| e.still_path.is_some()) {
-        let still_url = format!("https://image.tmdb.org/t/p/original{}", ep.still_path.as_ref().unwrap());
-        get_image_aspect_ratio(&still_url)
-    } else {
-        1.77777777
+    if score < framematch::CONFIRM_CORRELATION {
+        on_progress(UiEvent::FfmpegOutput(format!("Match Scan: No confident match (best correlation {:.2})", score)));
+        return no_matches();
+    }
+
+    let pos_ms = scan.start_time_ms + (time_secs * 1000.0).round() as u64;
+    on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Match confirmed (correlation {:.2})! Seeking to {}ms", score, pos_ms)));
+    vec![
+        UiEvent::SelectTreeItem { tree: Tree::TvShows, id: ep_id.0.clone() },
+        UiEvent::SeekPlayer { position_ms: pos_ms },
+    ]
+}
+
+/// Picks one episode per file and one file per episode from confident (score, file, episode)
+/// candidates, best score first. If two files both look like the same episode, the better
+/// one gets it and the other falls back to its next candidate, if it has one.
+fn assign_one_to_one(mut pairs: Vec<(f32, usize, usize)>, files: usize, episodes: usize) -> Vec<Option<usize>> {
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut episode_taken = vec![false; episodes];
+    let mut assignment: Vec<Option<usize>> = vec![None; files];
+    for (_, file, episode) in pairs {
+        if assignment[file].is_none() && !episode_taken[episode] {
+            episode_taken[episode] = true;
+            assignment[file] = Some(episode);
+        }
+    }
+    assignment
+}
+
+#[cfg(test)]
+mod bulk_match_tests {
+    use super::assign_one_to_one;
+
+    #[test]
+    fn best_score_wins_a_contested_episode() {
+        // Files 0 and 1 both look like episode 5; file 1 is the better match.
+        let a = assign_one_to_one(vec![(0.80, 0, 5), (0.95, 1, 5)], 2, 8);
+        assert_eq!(a, vec![None, Some(5)]);
+    }
+
+    #[test]
+    fn loser_falls_back_to_next_candidate() {
+        let a = assign_one_to_one(vec![(0.80, 0, 5), (0.95, 1, 5), (0.78, 0, 2)], 2, 8);
+        assert_eq!(a, vec![Some(2), Some(5)]);
+    }
+
+    #[test]
+    fn each_file_gets_at_most_one_episode() {
+        let a = assign_one_to_one(vec![(0.9, 0, 1), (0.85, 0, 2), (0.8, 1, 3)], 3, 4);
+        assert_eq!(a, vec![Some(1), Some(3), None]);
+    }
+
+    #[test]
+    fn nothing_confident_means_nothing_assigned() {
+        assert_eq!(assign_one_to_one(vec![], 2, 3), vec![None, None]);
+    }
+}
+
+/// Match Scans every unidentified file of a folder and proposes which episode each one is.
+/// Nothing is renamed here: the results go to the user, who confirms (and the front end
+/// then identifies the files one by one).
+pub fn bulk_match_scan(media: &MediaState, folder: String, command_str: String, on_progress: impl Fn(UiEvent)) -> Vec<UiEvent> {
+    let (files, episodes) = {
+        let media = unlock_media!(media);
+        let titles = media.file_backed_titles.borrow();
+        let files: Vec<(FileBackedTitleId, std::path::PathBuf, String)> = titles.iter()
+            .filter(|t| t.collection == folder
+                && !t.is_mapped()
+                && !t.file_name.ends_with(".d")
+                && !media.is_in_originals_dir(t.path()))
+            .map(|t| (t.id.clone(), t.path.clone(), t.file_name.clone()))
+            .collect();
+
+        // Episodes that already have a file can't be the answer for another one.
+        let episodes = media.tv_show_episodes.borrow();
+        let episodes: Vec<TvShowEpisode> = episodes.iter()
+            .filter(|e| e.still_path.is_some() && e.version.is_none()
+                && media.get_title_id_for_mappable(&MappableMediaId::TvEpisode(e.id.clone())).is_none())
+            .cloned()
+            .collect();
+        (files, episodes)
     };
-    on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Target aspect ratio: {:.2}", target_ar)));
 
-    on_progress(UiEvent::FfmpegOutput("Match Scan: Extracting frames (10fps)...".to_owned()));
-    let mut sample_hashes = Vec::new();
-
-    let mut cmd = std::process::Command::new("ffmpeg");
-    let vf;
-    if command_str.contains("nvenc") {
-        let cuvid_decoder = video_info.as_ref().and_then(|info| {
-            match info.codec_name.as_str() {
-                "h264" => Some("h264_cuvid"),
-                "hevc" => Some("hevc_cuvid"),
-                "mpeg2video" => Some("mpeg2_cuvid"),
-                "mpeg4" => Some("mpeg4_cuvid"),
-                "vc1" => Some("vc1_cuvid"),
-                "vp8" => Some("vp8_cuvid"),
-                "vp9" => Some("vp9_cuvid"),
-                _ => None,
-            }
-        });
-
-        cmd.arg("-hwaccel").arg("cuda");
-        if let Some(decoder) = cuvid_decoder {
-            cmd.arg("-c:v").arg(decoder);
-        }
-        cmd.arg("-hwaccel_output_format").arg("cuda");
-        vf = format!("setpts=PTS-STARTPTS,scale_cuda=32:32:force_original_aspect_ratio=increase,hwdownload,format=nv12,fps=10,crop=32:32,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709,format=rgb24");
-    } else {
-        cmd.arg("-hwaccel").arg("auto");
-        vf = format!("setpts=PTS-STARTPTS,fps=10,scale=32:32:force_original_aspect_ratio=increase,crop=32:32,format=rgb24");
+    let error = |message: &str| vec![UiEvent::ShowError { message: message.to_owned() }];
+    if files.is_empty() {
+        return error("This folder has no unidentified files to match.");
+    }
+    if episodes.is_empty() {
+        return error("There are no episodes with screenshots left to match against. Look up the show first, or the files are already identified.");
     }
 
-    let child_proc = cmd
-        .arg("-ss").arg("0")
-        .arg("-i").arg(&path)
-        .arg("-map").arg("0:v:0")
-        .arg("-vf").arg(&vf)
-        .arg("-f").arg("rawvideo")
-        .arg("-")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    on_progress(UiEvent::FfmpegOutput(format!("Match Scan: {} files in {}", files.len(), folder)));
+    let Some(library) = load_still_library(media, episodes, &on_progress) else {
+        return error("Couldn't load any reference screenshots to match against.");
+    };
 
-    match child_proc {
-        Ok(mut child) => {
-            let mut stdout = child.stdout.take().unwrap();
-            let stderr = child.stderr.take().unwrap();
-
-            let stderr_handle = thread::spawn(move || {
-                let mut s = String::new();
-                let mut reader = BufReader::new(stderr);
-                let _ = reader.read_to_string(&mut s);
-                s
-            });
-
-            let mut buffer = [0u8; 3072];
-            while stdout.read_exact(&mut buffer).is_ok() {
-                sample_hashes.push(buffer.to_vec());
-                if sample_hashes.len() % 500 == 0 {
-                    on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Extracted {} frames ({:.2}s)...", sample_hashes.len(), (sample_hashes.len() as f64) * 0.1)));
-                }
-            }
-            let _ = child.wait();
-            let stderr_output = stderr_handle.join().unwrap_or_default();
-
-            if sample_hashes.is_empty() {
-                on_progress(UiEvent::FfmpegOutput("Match Scan: Failed to extract frames".to_owned()));
-                if !stderr_output.is_empty() {
-                    for line in stderr_output.lines() {
-                        if !line.trim().is_empty() {
-                            on_progress(UiEvent::FfmpegOutput(format!("ffmpeg: {}", line)));
-                        }
-                    }
-                }
-                return vec![];
-            }
-        }
-        Err(e) => {
-            on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Failed to spawn ffmpeg: {}", e)));
-            return vec![];
-        }
-    }
-
-    let mut best_match = None;
-    let mut best_sample_index = 0;
-    let mut min_diff = u32::MAX;
-    let mut all_results = std::collections::HashMap::new();
-
-    let total_episodes = episodes_with_stills.len();
-    on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Comparing against {} episodes...", total_episodes)));
-
-    on_progress(UiEvent::FfmpegOutput("Match Scan: Pre-calculating video frame statistics...".to_owned()));
-    let sample_stats: Vec<_> = sample_hashes.par_iter().map(|h| get_hash_stats(h)).collect();
-
-    let mut episode_targets = Vec::new();
-    for (idx, ep) in episodes_with_stills.into_iter().enumerate() {
-        let cached_hash = {
-            let hash_lock = ep.still_hash.lock().unwrap();
-            hash_lock.clone()
+    // Scan every file; remember every confident (file, episode) pairing.
+    let total = files.len();
+    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+    let mut file_hits: Vec<Vec<(f32, f64)>> = vec![Vec::new(); total];
+    let mut file_dims: Vec<Option<(u32, u32)>> = vec![None; total];
+    for (i, (_, path, name)) in files.iter().enumerate() {
+        let prefix = format!("Match Scan [{}/{}]:", i + 1, total);
+        let progress = |e: UiEvent| match e {
+            UiEvent::FfmpegOutput(m) => on_progress(UiEvent::FfmpegOutput(m.replacen("Match Scan:", &prefix, 1))),
+            other => on_progress(other),
         };
-
-        let target_hash = if let Some(h) = cached_hash {
-            Some(h)
-        } else {
-            let still_path = ep.still_path.as_ref().unwrap();
-
-            let disk_hash = {
-                let m = unlock_media!(media);
-                m.get_still_hash(still_path)
-            };
-
-            if let Some(h) = disk_hash {
-                let mut hash_lock = ep.still_hash.lock().unwrap();
-                *hash_lock = Some(h.clone());
-                Some(h)
-            } else {
-                on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Hashing episode {}/{} ({})...", idx + 1, total_episodes, ep.series_key())));
-                let url = format!("https://image.tmdb.org/t/p/w500{}", still_path);
-                if let Some(h) = get_hash_from_url(&url) {
-                    let mut hash_lock = ep.still_hash.lock().unwrap();
-                    *hash_lock = Some(h.clone());
-
-                    let m = unlock_media!(media);
-                    m.save_still_hash(still_path, &h);
-
-                    Some(h)
-                } else {
-                    None
-                }
+        progress(UiEvent::FfmpegOutput(format!("Match Scan: {}", name)));
+        let Some(scan) = scan_title(path, &library, &command_str, &progress) else { continue };
+        for (still_idx, (score, _)) in scan.hits.iter().enumerate() {
+            if *score >= framematch::CONFIRM_CORRELATION {
+                pairs.push((*score, i, still_idx));
             }
-        };
-
-        if let Some(target_hash) = target_hash {
-            let stats = get_hash_stats(&target_hash);
-            episode_targets.push((ep, target_hash, stats));
         }
+        file_dims[i] = Some((scan.width, scan.height));
+        file_hits[i] = scan.hits;
     }
 
-    on_progress(UiEvent::FfmpegOutput("Match Scan: Comparing in parallel...".to_owned()));
-    let results: Vec<_> = episode_targets.into_par_iter().map(|(ep, target_hash, target_stats)| {
-        let mut ep_min_diff = u32::MAX;
-        let mut ep_best_sample_index = 0;
+    let assignment = assign_one_to_one(pairs, total, library.stills.len());
 
-        for (s_idx, (sample_hash, sample_stats)) in sample_hashes.iter().zip(sample_stats.iter()).enumerate() {
-            let diff = compare_hashes(&target_hash, target_stats, sample_hash, *sample_stats);
-            if diff < ep_min_diff {
-                ep_min_diff = diff;
-                ep_best_sample_index = s_idx;
-            }
-        }
-        (ep, ep_min_diff, ep_best_sample_index)
+    // Pictures for the review dialog: the frame each file matched at, and the episode's still.
+    on_progress(UiEvent::FfmpegOutput("Match Scan: Preparing previews...".to_owned()));
+    let preview_dir = std::env::temp_dir().join("rkwb_match_previews");
+    let _ = fs::remove_dir_all(&preview_dir);
+    let _ = fs::create_dir_all(&preview_dir);
+    let stills_dir = {
+        let media = unlock_media!(media);
+        media.stills_dir.clone()
+    };
+    let assigned: Vec<(usize, usize)> = assignment.iter().enumerate()
+        .filter_map(|(file, still)| still.map(|s| (file, s)))
+        .collect();
+    let previews: Vec<(Option<String>, Option<String>)> = assigned.par_iter().map(|&(file, still)| {
+        let (title_id, path, _) = &files[file];
+        let ep = &library.stills[still].0;
+        let frame_out = preview_dir.join(format!("{}.jpg", title_id.0));
+        let frame = extract_preview_frame(path, file_hits[file][still].1, &frame_out)
+            .then(|| frame_out.to_string_lossy().into_owned());
+        (frame, cached_tmdb_still(&stills_dir, ep))
     }).collect();
 
-    for (ep, ep_min_diff, ep_best_sample_index) in results {
-        all_results.insert(ep.id.0.clone(), MatchResult {
-            diff: ep_min_diff,
-            position_ms: start_time_ms + (ep_best_sample_index as u64) * 100,
-        });
-
-        if ep_min_diff < min_diff {
-            min_diff = ep_min_diff;
-            best_match = Some(ep.id.clone());
-            best_sample_index = ep_best_sample_index;
+    let mut matches = Vec::new();
+    let mut unmatched = Vec::new();
+    let mut previews = previews.into_iter();
+    for (file, ((title_id, _, file_name), assigned)) in files.iter().zip(&assignment).enumerate() {
+        match assigned {
+            Some(still) => {
+                let base = &library.stills[*still].0;
+                let (frame_path, still_path) = previews.next().unwrap_or((None, None));
+                // Identify the file as the edition its resolution calls for, the same way
+                // "detect formats" would, so it doesn't end up with no format at all.
+                let (target, edition) = episode_for_edition(media, base, file_dims[file]);
+                let label = format!("{} {} - {}", target.show_name, target.series_key(), target.name);
+                if media_has_file(media, &target) {
+                    unmatched.push(format!("{} (this episode already has a {} file)", file_name, edition.unwrap_or("matching")));
+                    continue;
+                }
+                matches.push(BulkMatch {
+                    title_id: title_id.0.clone(),
+                    file_name: file_name.clone(),
+                    episode_id: target.id.0.clone(),
+                    episode: match edition {
+                        Some(e) => format!("{} [{}]", label, e),
+                        None => label,
+                    },
+                    new_name: format!("{}.mkv", target.file_stem()),
+                    frame_path,
+                    still_path,
+                });
+            }
+            None => unmatched.push(file_name.clone()),
         }
     }
 
-    if let Some(ep_id) = best_match {
-        on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Finished. Best diff: {} at index {} ({:.2}s)", min_diff, best_sample_index, (best_sample_index as f64) * 0.1)));
+    on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Matched {} of {} files", matches.len(), total)));
+    vec![UiEvent::BulkMatchResults { matches, unmatched }]
+}
 
-        let mut events = vec![UiEvent::MatchResults {
-            tree: Tree::TvShows,
-            results: all_results,
-        }];
-
-        let pos_ms = start_time_ms + (best_sample_index as u64) * 100;
-        events.push(UiEvent::SelectTreeItem {
-            tree: Tree::TvShows,
-            id: ep_id.0.clone(),
-        });
-
-        // threshold for "good enough" match for seeking.
-        if min_diff < 40000 {
-            on_progress(UiEvent::FfmpegOutput(format!("Match Scan: Match confirmed! Seeking to {}ms", pos_ms)));
-            events.push(UiEvent::SeekPlayer {
-                position_ms: pos_ms,
-            });
-        }
-        return events;
-    } else {
-        on_progress(UiEvent::FfmpegOutput("Match Scan: No match found".to_owned()));
+/// The episode entry a file of the given resolution should be identified as: the edition
+/// slot (DVD / Blu-ray / 4K) matching its size, if the episode has one, else the base entry.
+fn episode_for_edition(media: &MediaState, base: &TvShowEpisode, dims: Option<(u32, u32)>) -> (TvShowEpisode, Option<&'static str>) {
+    let fallback = (base.clone(), None);
+    let Some((w, h)) = dims else { return fallback };
+    let edition = crate::media::edition_for_resolution(w, h);
+    let media = unlock_media!(media, fallback);
+    let Some(MappableMediaId::TvEpisode(id)) = media.edition_sibling(&MappableMediaId::TvEpisode(base.id.clone()), edition) else {
+        return (base.clone(), None);
+    };
+    let episodes = media.tv_show_episodes.borrow();
+    match episodes.iter().find(|e| e.id == id) {
+        Some(e) => (e.clone(), Some(edition)),
+        None => (base.clone(), None),
     }
+}
 
-    vec![]
+fn media_has_file(media: &MediaState, episode: &TvShowEpisode) -> bool {
+    let media = unlock_media!(media, false);
+    media.get_title_id_for_mappable(&MappableMediaId::TvEpisode(episode.id.clone())).is_some()
+}
+
+/// Saves one frame of the video, at its displayed shape, as a small JPEG.
+fn extract_preview_frame(video: &std::path::Path, time_secs: f64, out: &std::path::Path) -> bool {
+    std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{:.3}", time_secs.max(0.0)), "-i"]).arg(video)
+        .args(["-frames:v", "1", "-an", "-sn", "-vf", "scale=trunc(iw*sar/2)*2:ih,setsar=1,scale=-2:216", "-q:v", "3"])
+        .arg(out)
+        .stdout(Stdio::null()).stderr(Stdio::null())
+        .status().map(|s| s.success()).unwrap_or(false) && out.exists()
+}
+
+/// The episode's TMDB still on disk (downloading it into the stills cache if need be).
+fn cached_tmdb_still(stills_dir: &std::path::Path, ep: &TvShowEpisode) -> Option<String> {
+    let still_path = ep.still_path.as_ref()?;
+    // Same name `fetch_tmdb_still` uses, so the two share the cache.
+    let local = stills_dir.join(format!("{}_S{:0>2}E{:0>2}.jpg", ep.id.0, ep.season_number, ep.number));
+    if !local.exists() {
+        let url = format!("https://image.tmdb.org/t/p/w500{}", still_path);
+        let bytes = ureq::get(&url).call().and_then(|res| res.into_body().read_to_vec()).ok()?;
+        fs::write(&local, bytes).ok()?;
+    }
+    Some(local.to_string_lossy().into_owned())
 }
 
 pub fn fetch_tmdb_still(media: &MediaState, id: MappableMediaId) -> Vec<UiEvent> {
@@ -2415,6 +2555,50 @@ pub fn delete_film(media: &MediaState, id: String) -> Vec<UiEvent> {
     });
 
     media.delete_film(&film_id);
+    events.push(get_garbage_size(&media));
+    events
+}
+
+/// Removes a film's trailers, featurettes and other extras, leaving only its feature presentation.
+pub fn delete_film_special_features(media: &MediaState, id: String) -> Vec<UiEvent> {
+    let media = unlock_media!(media);
+    let raw_id = strip_id_prefix(&id);
+    let film_id = FilmId(raw_id);
+
+    let extras: Vec<FilmVideoId> = media.film_videos.borrow().iter()
+        .filter(|v| v.film_id == film_id && v.ty != "FeaturePresentation")
+        .map(|v| v.id.clone())
+        .collect();
+    if extras.is_empty() {
+        return Vec::new();
+    }
+
+    {
+        let confirmed = media.confirmed_plays.borrow();
+        let ids: Vec<MappableMediaId> = extras.iter().cloned().map(MappableMediaId::FilmVideo).collect();
+        let blocking = files_not_yet_safe_to_delete(&media, &confirmed, &ids);
+        if !blocking.is_empty() {
+            return vec![metadata_removal_blocked_error("special features", blocking)];
+        }
+    }
+
+    let mut events = Vec::new();
+    {
+        let mut titles = media.file_backed_titles.borrow_mut();
+        for title in titles.iter_mut() {
+            if let Some(MediaId::FilmVideo(v_id)) = &title.mapped_media {
+                if extras.contains(v_id) {
+                    title.mapped_media = None;
+                    events.push(get_tree_change_action_for_mapping_file(title.id.clone(), false));
+                }
+            }
+        }
+    }
+    for extra in &extras {
+        events.push(UiEvent::RemoveTreeItemById { tree: Tree::Films, id: extra.0.clone() });
+    }
+
+    media.delete_film_special_features(&film_id);
     events.push(get_garbage_size(&media));
     events
 }

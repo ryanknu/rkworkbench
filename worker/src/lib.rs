@@ -3,6 +3,7 @@
 mod media;
 mod ui;
 mod requests;
+mod framematch;
 pub mod tmdb;
 pub mod convert;
 
@@ -106,6 +107,7 @@ pub extern "C" fn start_rust_processing(ptrd: usize, media_dir: *const c_char, c
                 DeleteTvSeason(id, season) => requests::delete_tv_season(&MEDIA, id, season),
                 DeleteFilm(id) => requests::delete_film(&MEDIA, id),
                 DeleteFilmVideo(id) => requests::delete_film_video(&MEDIA, id),
+                DeleteFilmSpecialFeatures(id) => requests::delete_film_special_features(&MEDIA, id),
                 DeleteTitle(id) => requests::delete_title(&MEDIA, id),
                 UndeleteTitle(id) => requests::undelete_title(&MEDIA, id),
                 Unidentify(id) => requests::unidentify_tv_episode(&MEDIA, id),
@@ -114,6 +116,7 @@ pub extern "C" fn start_rust_processing(ptrd: usize, media_dir: *const c_char, c
                 CollectGarbage => requests::collect_garbage(&MEDIA),
                 RestoreOriginal(id) => requests::restore_original(&MEDIA, id),
                 MatchScan(id, command) => requests::match_scan(&MEDIA, id, command, |e| push!(cb, ptrd, &e)),
+                BulkMatchScan(folder, command) => requests::bulk_match_scan(&MEDIA, folder, command, |e| push!(cb, ptrd, &e)),
                 FetchTmdbStill(id) => requests::fetch_tmdb_still(&MEDIA, id),
                 FetchMkvInfo(path) => requests::fetch_mkv_info(&MEDIA, path),
                 AddToStitch(path) => requests::add_to_stitch(&MEDIA, path),
@@ -384,6 +387,15 @@ pub extern "C" fn delete_film(film_id: *const c_char) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn delete_film_special_features(film_id: *const c_char) {
+    println!("[rust] delete_film_special_features called");
+
+    let film_id = cstr(film_id);
+
+    SENDER.get().map(|s| s.lock().unwrap().send(DeleteFilmSpecialFeatures(film_id)));
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn delete_film_video(video_id: *const c_char) {
     println!("[rust] delete_film_video called");
 
@@ -452,6 +464,16 @@ pub extern "C" fn match_scan(id: *const c_char, command: *const c_char) {
     let command = cstr(command);
 
     SENDER.get().map(|s| s.lock().unwrap().send(MatchScan(id, command)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bulk_match_scan(folder: *const c_char, command: *const c_char) {
+    println!("[rust] bulk_match_scan called");
+
+    let folder = cstr(folder);
+    let command = cstr(command);
+
+    SENDER.get().map(|s| s.lock().unwrap().send(BulkMatchScan(folder, command)));
 }
 
 #[unsafe(no_mangle)]
