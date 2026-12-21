@@ -6,6 +6,8 @@
 #include <QMenu>
 #include <QAction>
 #include <QAudioOutput>
+#include <QFileInfo>
+#include <QVideoSink>
 #include <QProcess>
 #include <QDialog>
 #include <QLineEdit>
@@ -31,6 +33,7 @@
 #include <optional>
 #include <unordered_map>
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <QMouseEvent>
 #include <QMediaMetaData>
@@ -628,7 +631,8 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
 
             _clearMetadataPanel();
             fetch_mkv_info(path.c_str());
-            ui->metadataTitle->setText(q(path));
+            ui->metadataTitle->setText(QFileInfo(q(path)).fileName());
+            _setFileInfo(q(path), index.data(TreeRole::Format).toString());
 
             _loadInPlayer(q(path));
         } else {
@@ -657,6 +661,7 @@ void MainWindow::setAppModel(AppModel *theModel, std::string mediaDir) {
                 if (fileName) {
                     _mSeekPending = true;
                     fetch_mkv_info(fileName);
+                    _setFileInfo(q(fileName), index.data(TreeRole::Format).toString());
                     _loadInPlayer(q(fileName));
                     free_string(fileName);
                 } else {
@@ -754,7 +759,6 @@ MainWindow::MainWindow(QWidget *parent)
     player = new QMediaPlayer;
     player->setVideoOutput(ui->videoWidget);
     player->setAudioOutput(audioOutput);
-    ui->videoWidget->installEventFilter(this);
     // QVideoWidget::sizeHint() reports the *decoded frame's* pixel size once
     // a video is loaded (e.g. 1920x1080 for Blu-ray sources). Our height
     // recompute below calls setFixedHeight(), which internally invalidates
@@ -770,13 +774,6 @@ MainWindow::MainWindow(QWidget *parent)
         pol.setHorizontalPolicy(QSizePolicy::Ignored);
         ui->videoWidget->setSizePolicy(pol);
     }
-    connect(player, &QMediaPlayer::metaDataChanged, [&]() {
-        auto resolution = player->metaData().value(QMediaMetaData::Resolution).toSize();
-        if (resolution.width() > 0 && resolution.height() > 0) {
-            _mVideoAspectRatio = (double)resolution.width() / resolution.height();
-            _updateVideoWidgetHeight();
-        }
-    });
     connect(player, &QMediaPlayer::durationChanged, [&](qint64 v) {
         // Seeking is handled in the mediaStatusChanged handler below, once
         // the backend actually reports the media as loaded/seekable.
@@ -803,16 +800,8 @@ MainWindow::MainWindow(QWidget *parent)
         ui->seekPos->setText(_formatPositionMs(v));
         _mRequestedPlayerPosition = v;
     });
-    connect(ui->seekFwd, &QPushButton::clicked, [&] {
-        auto pos = player->position() + 42;
-        player->setPosition(pos);
-        _mRequestedPlayerPosition = pos;
-    });
-    connect(ui->seekRev, &QPushButton::clicked, [&] {
-        auto pos = player->position() - 42;
-        player->setPosition(pos);
-        _mRequestedPlayerPosition = pos;
-    });
+    connect(ui->seekFwd, &QPushButton::clicked, [&] { _stepFrame(+1); });
+    connect(ui->seekRev, &QPushButton::clicked, [&] { _stepFrame(-1); });
     // Manually entered position: seek when the user presses Enter.
     connect(ui->seekPos, &QLineEdit::returnPressed, [&] {
         auto parsed = _parsePositionMs(ui->seekPos->text());
@@ -1371,12 +1360,12 @@ MainWindow::MainWindow(QWidget *parent)
     });
 
     // Button handlers
-    connect(ui->playBtn, &QPushButton::clicked, [&]() {
-        player->play();
+    connect(ui->playPauseBtn, &QPushButton::clicked, [&]() {
+        if (player->playbackState() == QMediaPlayer::PlayingState) player->pause();
+        else player->play();
     });
-
-    connect(ui->pauseBtn, &QPushButton::clicked, [&]() {
-        player->pause();
+    connect(player, &QMediaPlayer::playbackStateChanged, [&](QMediaPlayer::PlaybackState st) {
+        ui->playPauseBtn->setText(st == QMediaPlayer::PlayingState ? "⏸" : "▶");
     });
 
     connect(ui->tmdbFetchBtn, &QPushButton::clicked, [&]() {
@@ -1495,39 +1484,12 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
-    if (watched == ui->videoWidget && event->type() == QEvent::Resize) {
-        // Skip while the trees' drag-to-resize handle is active: videoWidget
-        // is a native (real X11) window, and its width already tracks the
-        // tree columns' widths via the layout, so every mouse-move tick of
-        // that drag was also triggering a native height resize here - the
-        // resulting resize churn fought with the drag and made it janky.
-        // Leave the widget's height alone mid-drag and snap it to the
-        // correct aspect-locked size once the drag ends (mouseReleaseEvent).
-        if (!appModel || !appModel->isDragActive()) {
-            _updateVideoWidgetHeight();
-        }
-    }
     return QMainWindow::eventFilter(watched, event);
-}
-
-// Keeps the video widget's own bounding box locked to the loaded video's
-// aspect ratio (QVideoWidget itself always letterboxes internally, but we
-// don't want the widget's rectangle - and the space it claims in the layout
-// - to be taller than the video actually needs). setFixedHeight() pins the
-// widget's vertical size policy to Fixed, so the expanding spacer below it
-// in the layout absorbs whatever vertical space is left over, keeping the
-// player anchored to the top instead of stretching or centering.
-void MainWindow::_updateVideoWidgetHeight()
-{
-    int w = ui->videoWidget->width();
-    if (w <= 0 || _mVideoAspectRatio <= 0) return;
-    ui->videoWidget->setFixedHeight(qRound(w / _mVideoAspectRatio));
 }
 
 void MainWindow::mouseReleaseEvent(QMouseEvent *event)
 {
     appModel->resetDrag();
-    _updateVideoWidgetHeight();
 }
 
 void MainWindow::mouseMoveEvent(QMouseEvent *event)
@@ -2004,6 +1966,14 @@ void MainWindow::_findVlc() {
     qDebug() << "VLC not found (neither 'vlc' in PATH nor 'org.videolan.VLC' in flatpak)";
 }
 
+// Fills the right-hand pane's local file details.
+void MainWindow::_setFileInfo(const QString &path, const QString &format) {
+    QFileInfo fi(path);
+    ui->metadataPath->setText(QString("Path: %1").arg(path));
+    ui->metadataSize->setText(fi.exists() ? QString("Size: %1").arg(QLocale().formattedDataSize(fi.size())) : "");
+    ui->metadataFormat->setText(format.isEmpty() ? "" : QString("Format: %1").arg(format));
+}
+
 void MainWindow::_clearMetadataPanel() {
     ui->metadataStill->clear();
     ui->metadataTitle->clear();
@@ -2012,6 +1982,9 @@ void MainWindow::_clearMetadataPanel() {
     ui->metadataRuntime->clear();
     ui->metadataPortable->clear();
     ui->metadataOverview->clear();
+    ui->metadataPath->clear();
+    ui->metadataSize->clear();
+    ui->metadataFormat->clear();
     ui->tracksGroup->hide();
     
     QLayoutItem *item;
@@ -2065,6 +2038,30 @@ void MainWindow::_selectSeekableAudioTrack() {
         qDebug() << "Switching away from lossless audio track" << active << "to seek-friendly track" << fallback;
         player->setActiveAudioTrack(fallback);
     }
+}
+
+// Steps exactly one frame. The player only takes milliseconds, so work on the
+// frame grid: find the frame the current position falls in, move to the
+// neighbouring frame, and seek to that frame's *midpoint* so ms rounding in
+// the backend can't land us back in the frame we started from.
+void MainWindow::_stepFrame(int direction) {
+    double fps = player->metaData().value(QMediaMetaData::VideoFrameRate).toDouble();
+    if (fps < 1.0 || fps > 240.0) fps = 24000.0 / 1001.0;
+    if (player->playbackState() == QMediaPlayer::PlayingState) player->pause();
+    // Base on the last requested position if the player hasn't caught up with
+    // a seek yet, so rapid clicks keep advancing rather than repeating.
+    qint64 cur = _mLastStepTarget >= 0 && _mStepTimer.isValid() && _mStepTimer.elapsed() < 400
+        ? _mLastStepTarget : player->position();
+    qint64 frame = (qint64)std::floor(cur * fps / 1000.0) + direction;
+    if (frame < 0) frame = 0;
+    qint64 pos = (qint64)std::ceil((frame + 0.5) * 1000.0 / fps);
+    auto maximum = player->duration();
+    if (maximum > 0) pos = std::min(pos, maximum);
+    _mLastStepTarget = pos;
+    _mStepTimer.restart();
+    player->setPosition(pos);
+    ui->seekPos->setText(_formatPositionMs(pos));
+    _mRequestedPlayerPosition = pos;
 }
 
 void MainWindow::_populateAudioTrackCombo() {
@@ -2476,7 +2473,7 @@ void MainWindow::processMessage(std::string message) {
             QPixmap pixmap(q(path));
             if (!pixmap.isNull()) {
                 if (pixmap.width() > 0) {
-                    ui->metadataStill->setPixmap(pixmap.scaled(ui->metadataStill->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                    ui->metadataStill->setPixmap(pixmap.scaled(ui->metadataStill->maximumSize(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
                 }
             }
         }

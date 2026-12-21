@@ -13,6 +13,7 @@
 #include <QLabel>
 #include <QAction>
 #include <QMediaPlayer>
+#include <QElapsedTimer>
 #include <QTimer>
 #include <QCloseEvent>
 #include <QNetworkAccessManager>
@@ -75,7 +76,6 @@ private:
 	// UI State
 	qint64 _mRequestedPlayerPosition = 0;
 	bool _mSeekPending = false;
-	double _mVideoAspectRatio = 16.0 / 9.0;
 	int ffmpegQueueCount = 0;
 	int ffmpegActiveCount = 0;
 	int rsyncQueueCount = 0;
@@ -133,10 +133,13 @@ private:
 	std::string _getIdForSelectedItemInTree(QTreeView *&tree);
 	void _findVlc();
 	void _clearMetadataPanel();
+	void _setFileInfo(const QString &path, const QString &format);
 	void _loadInPlayer(QString path);
 	void _selectSeekableAudioTrack();
 	void _populateAudioTrackCombo();
-	void _updateVideoWidgetHeight();
+	void _stepFrame(int direction);
+	qint64 _mLastStepTarget = -1;
+	QElapsedTimer _mStepTimer;
 	bool _mPopulatingAudioTrackCombo = false;
 	QString _vlcProgram;
 	QStringList _vlcArgs;

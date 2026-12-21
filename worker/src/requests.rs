@@ -2475,7 +2475,7 @@ pub fn fetch_tmdb_still(media: &MediaState, id: MappableMediaId) -> Vec<UiEvent>
             let films = media.films.borrow();
             let Some(film) = films.iter().find(|f| f.id == video.film_id) else { return vec![]; };
             let metadata = MediaMetadata {
-                title: format!("{} - {}", film.name, video.name),
+                title: if video.version.is_some() || video.name == "Feature Presentation" { film.name.clone() } else { format!("{} - {}", film.name, video.name) },
                 overview: film.overview.clone(),
                 language: film.original_language.clone(),
                 release_date: film.release_date.clone(),
